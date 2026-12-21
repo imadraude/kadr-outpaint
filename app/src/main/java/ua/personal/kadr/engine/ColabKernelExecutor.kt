@@ -404,6 +404,7 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
         hfToken: String,
         cfgScale: Float = 5.0f,
         controlScale: Float = 0.85f,
+        hasCustomPrompt: Boolean = false,
         onProgress: (stage: String, detail: String, completed: Int, total: Int, stepSeconds: Float) -> Unit,
         onCancelHandle: (() -> Unit) -> Unit
     ): Pair<Bitmap, String> {
@@ -433,6 +434,7 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
             put("hf_token", hfToken.trim())
             put("cfg_scale", cfgScale.toDouble())
             put("control_scale", controlScale.toDouble())
+            put("has_custom_prompt", hasCustomPrompt)
         }.toString()
 
         val script = buildOutpaintScript(configJson)
@@ -680,14 +682,14 @@ try:
     _kadr_flux_prompt_cache = globals().setdefault('_kadr_flux_prompt_cache', {})
     _kadr_flux_dir = globals().setdefault('_kadr_flux_dir', {})
 
-    if globals().get('_kadr_worker_ver') != 6:
+    if globals().get('_kadr_worker_ver') != 7:
         for _k in list(_kadr_pipes.keys()):
             del _kadr_pipes[_k]
         _kadr_flux_prompt_cache.clear()
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        globals()['_kadr_worker_ver'] = 6
+        globals()['_kadr_worker_ver'] = 7
 
     _w = int(_kadr_cfg['width'])
     _h = int(_kadr_cfg['height'])
@@ -803,10 +805,16 @@ try:
             return callback_kwargs
 
         _pe_cpu, _ppe_cpu = _kadr_flux_prompt_cache[_prompt]
-        _in_np = np.array(_img)
+        _in_np = np.array(_img).copy()
         _mask_np = np.array(_mask)
-        _in_np[_mask_np > 127] = 0
+        _unmasked = _in_np[_mask_np <= 127]
+        if len(_unmasked) > 0:
+            _fill_rgb = np.median(_unmasked.reshape(-1, 3), axis=0).astype(np.uint8)
+        else:
+            _fill_rgb = np.array([128, 128, 128], dtype=np.uint8)
+        _in_np[_mask_np > 127] = _fill_rgb
         _flux_img = Image.fromarray(_in_np)
+        _flux_gs = 25.0 if _kadr_cfg.get('has_custom_prompt') else 18.0
         _out = _pipe(
             prompt=None,
             prompt_embeds=_pe_cpu.to(_kadr_device, dtype=_flux_dtype),
@@ -816,7 +824,7 @@ try:
             height=_h,
             width=_w,
             num_inference_steps=_steps,
-            guidance_scale=30.0,
+            guidance_scale=_flux_gs,
             generator=_gen,
             callback_on_step_end=_on_step
         ).images[0]
@@ -882,7 +890,7 @@ try:
         _cnet_np[_mask_np > 127] = 0
         _cnet_img = Image.fromarray(_cnet_np)
         _neg_base = _kadr_cfg.get('negative_prompt', '').strip()
-        _neg_extra = 'extra object, hat on head, floating object, artifacts'
+        _neg_extra = 'collage, split screen, grid, multiple panels, photo strip, duplicate person, repeated face, extra object, hat on head, floating object, artifacts'
         _neg = f'{_neg_base}, {_neg_extra}' if _neg_base else _neg_extra
         _out = _pipe(
             prompt=_prompt,

@@ -210,8 +210,9 @@ class GenerationService : Service() {
 
         val modelLabel = if (s.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"
         val steps = if (s.stepsOverride > 0) s.stepsOverride else if (s.remoteModel == "flux_fill") 20 else 28
+        val hasCustomPrompt = s.userPrompt.trim().isNotEmpty()
         val prompt = s.userPrompt.trim().ifEmpty {
-            "seamless natural continuation of the background and scene, matching lighting, colors and perspective, photorealistic, high detail"
+            "single uncropped photograph, simple natural background extension continuing the surrounding wall, ceiling or environment with matching soft lighting and colors, open empty space"
         }
 
         GenerationBus.update {
@@ -277,6 +278,7 @@ class GenerationService : Service() {
                 hfToken = s.colabHfToken,
                 cfgScale = s.colabCfgScale,
                 controlScale = s.colabControlScale,
+                hasCustomPrompt = hasCustomPrompt,
                 onProgress = { stage, detail, completed, total, stepSec ->
                     if (!GenerationBus.state.value.cancelling) {
                         GenerationBus.update {
@@ -384,8 +386,9 @@ class GenerationService : Service() {
 
         val modelLabel = if (s.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"
         val steps = if (s.stepsOverride > 0) s.stepsOverride else if (s.remoteModel == "flux_fill") 20 else 28
+        val hasCustomPrompt = s.userPrompt.trim().isNotEmpty()
         val prompt = s.userPrompt.trim().ifEmpty {
-            "seamless natural continuation of the background and scene, matching lighting, colors and perspective, photorealistic, high detail"
+            "single uncropped photograph, simple natural background extension continuing the surrounding wall, ceiling or environment with matching soft lighting and colors, open empty space"
         }
 
         GenerationBus.update {
