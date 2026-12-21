@@ -103,7 +103,7 @@ def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda'):
     _steps = int(_kadr_cfg['steps'])
     _img = image.convert('RGB').resize((_w, _h), Image.Resampling.LANCZOS)
     _mask = mask.convert('L').resize((_w, _h), Image.Resampling.NEAREST)
-    _gen = torch.Generator(device='cuda').manual_seed(seed)
+    _gen = torch.Generator(device=_kadr_device).manual_seed(seed)
 
     if 'dir' not in _kadr_flux_dir or not os.path.isdir(_kadr_flux_dir['dir']):
         _set_stage('Завантаження T5/VAE FLUX.1-Fill…', 'CutePickle/FLUX.1-Fill-dev-nf4', 6900)
