@@ -36,6 +36,15 @@ class ColabSessionStore(context: Context) {
     fun load(): ColabSessionState? {
         // Старі версії зберігали також сесії інших ноутбуків.
         if (!prefs.getBoolean("created_by_kadr", false)) return null
+        return readSession()
+    }
+
+    fun previousSession(): ColabSessionState? {
+        if (prefs.contains("created_by_kadr")) return null
+        return readSession()?.takeIf { it.kernelId.isNotBlank() && it.sessionId.isNotBlank() }
+    }
+
+    private fun readSession(): ColabSessionState? {
         val endpoint = prefs.getString("endpoint", null)?.takeIf { it.isNotBlank() } ?: return null
         val proxyUrl = prefs.getString("proxy_url", null)?.takeIf { it.isNotBlank() } ?: return null
         val proxyToken = prefs.getString("proxy_token", null)?.takeIf { it.isNotBlank() } ?: return null
@@ -209,6 +218,28 @@ class ColabApiClient(private val http: OkHttpClient) {
                 throwHttpError("unassign POST", resp.code, raw)
             }
         }
+    }
+
+    fun restorePrevious(accessToken: String, store: ColabSessionStore, previous: ColabSessionState) {
+        check(store.previousSession() == previous) { "Сесія вже змінилася" }
+        val current = listAssignments(accessToken).firstOrNull { it.endpoint == previous.endpoint }
+        if (current == null) {
+            store.clear()
+            return
+        }
+        check(!GenerationBus.state.value.isRunning) { "Генерація вже триває" }
+        // Попереднє ядро тримає старі бібліотеки й ваги у VRAM.
+        val kernelId = ColabKernelExecutor(http).restartPreviousIfIdle(
+            current.proxyUrl, current.proxyToken, previous.kernelId
+        )
+        check(store.previousSession() == previous) { "Сесія вже змінилася" }
+        store.save(previous.copy(
+            kernelId = kernelId,
+            proxyUrl = current.proxyUrl,
+            proxyToken = current.proxyToken,
+            tokenExpiresAtMs = current.tokenExpiresAtMs,
+            accelerator = current.accelerator
+        ))
     }
 
     fun ensureT4Runtime(

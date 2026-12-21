@@ -147,6 +147,25 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
         runCatching { http.newCall(req).execute().close() }
     }
 
+    fun restartPreviousIfIdle(proxyUrl: String, proxyToken: String, kernelId: String): String {
+        val req = Request.Builder()
+            .url("${proxyUrl.trimEnd('/')}/api/kernels/${enc(kernelId)}?authuser=0")
+            .header("X-Colab-Client-Agent", ColabApiClient.CLIENT_AGENT)
+            .header("X-Colab-Runtime-Proxy-Token", proxyToken)
+            .header("Authorization", "Bearer $proxyToken")
+            .build()
+        http.newCall(req).execute().use { resp ->
+            if (resp.code == 404) return ""
+            check(resp.isSuccessful) { "Не вдалося перевірити ядро Colab (HTTP ${resp.code})" }
+            val kernel = JSONObject(resp.body?.string().orEmpty())
+            check(kernel.optString("id") == kernelId && kernel.optString("execution_state") == "idle") {
+                "Попереднє ядро зайняте або змінилося. Повторіть пізніше."
+            }
+        }
+        restartKernel(proxyUrl, proxyToken, kernelId)
+        return kernelId
+    }
+
     fun restartKernel(proxyUrl: String, proxyToken: String, kernelId: String) {
         if (kernelId.isBlank()) error("Немає активного ядра")
         val cleanBase = proxyUrl.trimEnd('/')

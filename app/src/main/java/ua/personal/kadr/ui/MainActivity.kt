@@ -487,6 +487,43 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        if (isColab) {
+            val store = ColabSessionStore(this)
+            val previous = store.previousSession()
+            if (previous != null) {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("Відновити попередню сесію Colab?")
+                    .setMessage("Попередня версія працювала з ${previous.accelerator}. Якщо ця GPU була лише для «Кадра», можна перезапустити її ядро й продовжити генерацію. Дані в оперативній пам’яті ядра буде втрачено. На сесію діятимуть налаштування авто-сну.")
+                    .setPositiveButton("Відновити") { _, _ ->
+                        binding.btnPrimaryAction.isEnabled = false
+                        lifecycleScope.launch {
+                            val failure = runCatching {
+                                withContext(Dispatchers.IO) {
+                                    val token = ColabAuthManager(this@MainActivity).getValidAccessToken(colabHttp)
+                                    ColabApiClient(colabHttp).restorePrevious(token, store, previous)
+                                }
+                            }.exceptionOrNull()
+                            updateDimensionsAndCta()
+                            if (failure != null) {
+                                Toast.makeText(this@MainActivity, failure.message, Toast.LENGTH_LONG).show()
+                            } else if (currentBitmap === bmp && settings.backend == "colab" &&
+                                !GenerationBus.state.value.isRunning) {
+                                onPrimaryClicked()
+                            }
+                        }
+                    }
+                    .setNeutralButton("Запросити нову") { _, _ ->
+                        if (store.previousSession() == previous) {
+                            store.clear()
+                            onPrimaryClicked()
+                        }
+                    }
+                    .setNegativeButton("Скасувати", null)
+                    .show()
+                return
+            }
+        }
+
         // Persist prompt before start
         settings = settings.copy(userPrompt = binding.etPrompt.text?.toString().orEmpty())
         settingsStore.save(settings)
