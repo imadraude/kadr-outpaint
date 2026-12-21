@@ -198,7 +198,7 @@ class GenerationService : Service() {
         }
     }
 
-    private fun runColabJob(seq: Long, job: GenerationJob) {
+    private suspend fun runColabJob(seq: Long, job: GenerationJob) {
         ColabIdleManager.cancelAutoSleep(this)
         val s = job.settings
         val auth = ColabAuthManager(this)
@@ -246,15 +246,15 @@ class GenerationService : Service() {
         }
         updateNotification("Авторизація Colab…", 0, 0)
 
+        val t0 = System.nanoTime()
         val prepared = OutpaintImageProcessor.prepareInputs(
             original = job.original,
             plan = job.plan,
             useGreenBorder = false,
             useMask = true,
-            maskOverlapPx = 12
+            maskOverlapPx = 12,
+            fluxFill = true
         )
-
-        val t0 = System.nanoTime()
         val outPair = try {
             val accessToken = auth.getValidAccessToken(colabHttp)
             val api = ColabApiClient(colabHttp)
@@ -271,6 +271,8 @@ class GenerationService : Service() {
 
             val executor = ColabKernelExecutor(colabHttp)
             executor.runOutpaint(
+                cache = ColabPromptCache(cacheDir, prompt),
+                cacheScope = scope,
                 session = session,
                 sessionStore = sessionStore,
                 inputBitmap = prepared.previewBitmap,
@@ -294,11 +296,15 @@ class GenerationService : Service() {
                                 activeBackend = "Colab ${session.accelerator}"
                             )
                         }
+                        if (completed == 0 && total == steps && stage.startsWith("Генерація")) {
+                            val seconds = (System.nanoTime() - t0) / 1_000_000_000.0
+                            ColabKernelExecutor.appendLog(String.format(Locale.US, "KADR_INFO:preparation=%.2fs", seconds))
+                        }
                         val nText = if (total > 0) {
                             if (stepSec > 0f) {
                                 String.format(Locale.US, "%s %d/%d · %.1f с/кр", stage, completed, total, stepSec)
                             } else {
-                                "$stage $completed/$total"
+                                if (total == 100) "$stage $completed% · $detail" else "$stage $completed/$total"
                             }
                         } else {
                             stage
@@ -416,15 +422,15 @@ class GenerationService : Service() {
             )
         }
 
+        val t0 = System.nanoTime()
         val prepared = OutpaintImageProcessor.prepareInputs(
             original = job.original,
             plan = job.plan,
             useGreenBorder = false,
             useMask = true,
-            maskOverlapPx = 12
+            maskOverlapPx = 12,
+            fluxFill = true
         )
-
-        val t0 = System.nanoTime()
         GenerationBus.update {
             it.copy(
                 stageLabel = "Відправка на Colab / LAN",
@@ -490,7 +496,7 @@ class GenerationService : Service() {
         genBmp.recycle()
     }
 
-    private fun runJob(seq: Long, job: GenerationJob) {
+    private suspend fun runJob(seq: Long, job: GenerationJob) {
         if (job.settings.backend == "colab") {
             runColabJob(seq, job)
             return

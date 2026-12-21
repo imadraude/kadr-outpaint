@@ -2,6 +2,11 @@ package ua.personal.kadr.engine
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -386,7 +391,9 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
         failureRef.get()?.let { throw it }
     }
 
-    fun runOutpaint(
+    internal suspend fun runOutpaint(
+        cache: ColabPromptCache,
+        cacheScope: CoroutineScope,
         session: ColabSessionState,
         sessionStore: ColabSessionStore,
         inputBitmap: Bitmap,
@@ -401,20 +408,33 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
         onProgress: (stage: String, detail: String, completed: Int, total: Int, stepSeconds: Float) -> Unit,
         onCancelHandle: (() -> Unit) -> Unit
     ): Pair<Bitmap, String> {
-        onProgress("Підключення до ядра…", session.accelerator, 0, 0, 0f)
-        val kernelId = ensureKernel(session.proxyUrl, session.proxyToken, session.kernelId)
-        val updatedSession = session.copy(kernelId = kernelId)
-        sessionStore.save(updatedSession)
-
-        onProgress("Відправка фото на Colab…", "${width}×${height}", 0, 0, 0f)
-        uploadFile(updatedSession.proxyUrl, updatedSession.proxyToken, "content/kadr_in.png", bitmapToPng(inputBitmap))
-        val maskBytes = if (maskGray != null && maskGray.size == width * height) {
-            grayMaskToPng(maskGray, width, height)
-        } else {
-            val white = ByteArray(width * height) { 0xFF.toByte() }
-            grayMaskToPng(white, width, height)
+        onProgress("Підключення ядра й передавання фото…", "${width}×${height}", 0, 0, 0f)
+        val sessionId = session.sessionId.ifBlank { UUID.randomUUID().toString() }
+        val hasCache = AtomicBoolean(cache.onServer(sessionId))
+        val updatedSession = coroutineScope {
+            val kernel = async(Dispatchers.IO) {
+                val id = ensureKernel(session.proxyUrl, session.proxyToken, session.kernelId)
+                session.copy(kernelId = id, sessionId = sessionId).also(sessionStore::save)
+            }
+            launch(Dispatchers.IO) {
+                uploadFile(session.proxyUrl, session.proxyToken, "content/kadr_in.png", bitmapToPng(inputBitmap))
+            }
+            launch(Dispatchers.IO) {
+                val mask = maskGray?.takeIf { it.size == width * height } ?: ByteArray(width * height) { -1 }
+                uploadFile(session.proxyUrl, session.proxyToken, "content/kadr_mask.png", grayMaskToPng(mask, width, height))
+            }
+            if (!hasCache.get()) launch(Dispatchers.IO) {
+                try {
+                    val data = cache.read() ?: return@launch
+                    uploadFile(session.proxyUrl, session.proxyToken, cache.remotePath, data)
+                    hasCache.set(true)
+                } catch (e: Exception) {
+                    appendLog("Кеш опису недоступний (${e.javaClass.simpleName}). Опис обробить Colab.")
+                }
+            }
+            kernel.await()
         }
-        uploadFile(updatedSession.proxyUrl, updatedSession.proxyToken, "content/kadr_mask.png", maskBytes)
+        if (GenerationBus.state.value.cancelling) throw CancelledException("Скасовано")
 
         val configJson = JSONObject().apply {
             put("prompt", prompt)
@@ -437,12 +457,26 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
         executeCode(
             proxyUrl = updatedSession.proxyUrl,
             proxyToken = updatedSession.proxyToken,
-            kernelId = kernelId,
-            sessionId = updatedSession.sessionId.ifBlank { UUID.randomUUID().toString() },
+            kernelId = updatedSession.kernelId,
+            sessionId = sessionId,
             code = script,
             idleTimeoutMs = 180_000L,
             onStdoutLine = { line ->
                 when {
+                    line == "KADR_PROMPT:ready" || line == "KADR_PROMPT:written" -> {
+                        cache.markOnServer(sessionId)
+                        // Завантаження кешу відбувається під час генерації, поза потоком WebSocket.
+                        if (line == "KADR_PROMPT:written" || !hasCache.get()) {
+                            cacheScope.launch(Dispatchers.IO) {
+                                try {
+                                    cache.save(downloadFile(session.proxyUrl, session.proxyToken, cache.remotePath))
+                                    appendLog("Кеш опису збережено на пристрої")
+                                } catch (e: Exception) {
+                                    appendLog("Не вдалося зберегти кеш опису (${e.javaClass.simpleName})")
+                                }
+                            }
+                        }
+                    }
                     line.startsWith("KADR_INFO:precision=") -> {
                         precision.set(line.substringAfter('=').trim().removePrefix("torch."))
                     }
@@ -558,6 +592,8 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
         private val logLines = ArrayDeque<String>()
 
         fun appendLog(line: String) {
+            // Повторювані оновлення прогресу швидко витісняють діагностику підготовки.
+            if (line.startsWith("KADR_HB:") || line.startsWith("KADR_DL:")) return
             val clean = line.trim().take(240)
             if (clean.isEmpty()) return
             synchronized(logLines) {

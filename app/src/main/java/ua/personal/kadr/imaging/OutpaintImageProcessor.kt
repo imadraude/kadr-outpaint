@@ -23,12 +23,16 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 data class PreparedInputs(
-    val inputRgb: ByteArray,
     val maskGray: ByteArray?,
     val width: Int,
     val height: Int,
     val previewBitmap: Bitmap
-)
+) {
+    // Colab отримує лише PNG. Нативному рушію потрібен окремий масив RGB.
+    val inputRgb: ByteArray by lazy(LazyThreadSafetyMode.NONE) {
+        OutpaintImageProcessor.bitmapToRgb(previewBitmap)
+    }
+}
 
 object OutpaintImageProcessor {
 
@@ -119,7 +123,8 @@ object OutpaintImageProcessor {
         plan: GenerationPlan,
         useGreenBorder: Boolean,
         useMask: Boolean,
-        maskOverlapPx: Int = 8
+        maskOverlapPx: Int = 8,
+        fluxFill: Boolean = false
     ): PreparedInputs {
         val w = plan.workWidth
         val h = plan.workHeight
@@ -135,7 +140,10 @@ object OutpaintImageProcessor {
             plan.origCropY + plan.origCropH
         )
 
-        if (useGreenBorder) {
+        if (fluxFill) {
+            // Воркер замінює всі пікселі під маскою. Не кодуємо в PNG зайве розмите віддзеркалення.
+            canvas.drawBitmap(original, srcRect, dstRect, paint)
+        } else if (useGreenBorder) {
             // Pure #00FF00 expected by fal/flux-2-klein-4B-outpaint-lora
             canvas.drawColor(Color.rgb(0, 255, 0))
             canvas.drawBitmap(original, srcRect, dstRect, paint)
@@ -146,13 +154,12 @@ object OutpaintImageProcessor {
             canvas.drawBitmap(original, srcRect, dstRect, paint)
         }
 
-        val rgb = bitmapToRgb(canvasBmp)
         val mask = if (useMask) {
             buildOutpaintMask(w, h, dstRect, overlapPx = maskOverlapPx)
         } else {
             null
         }
-        return PreparedInputs(rgb, mask, w, h, canvasBmp)
+        return PreparedInputs(mask, w, h, canvasBmp)
     }
 
     fun rgbToBitmap(rgb: ByteArray, width: Int, height: Int): Bitmap {

@@ -1,8 +1,54 @@
-import base64, gc, json, os, secrets, subprocess, sys, threading, time
+import base64
+import gc
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from importlib import metadata
+from pathlib import Path
 
 REQUIREMENTS = "diffusers==0.36.0 transformers==4.57.3 accelerate==1.12.0 safetensors==0.7.0 bitsandbytes==0.49.0 sentencepiece==0.2.1 gguf==0.17.1 huggingface-hub==0.36.0"
 _state = globals().setdefault('_kadr_flux_v9', {})
 _lock = _state.setdefault('lock', threading.Lock())
+
+
+
+# Ревізії фіксують ваги й токенізатори, на яких обчислено кеш опису.
+_MODEL_REPO = 'CutePickle/FLUX.1-Fill-dev-nf4'
+_MODEL_REV = 'ca6d0e38687c451b1efa7538a64cd442bb30ebc7'
+_GGUF_REPO = 'YarvixPA/FLUX.1-Fill-dev-GGUF'
+_GGUF_REV = '78b83f1da140a4dcd6466580516544e1f6effe3e'
+_GGUF_FILE = 'flux1-fill-dev-Q4_K_S.gguf'
+_PIPE_FILES = (
+    'model_index.json', 'scheduler/scheduler_config.json', 'transformer/config.json',
+    'vae/config.json', 'vae/diffusion_pytorch_model.safetensors',
+)
+_TEXT_FILES = (
+    'text_encoder_2/model-00001-of-00002.safetensors', 'text_encoder_2/model-00002-of-00002.safetensors',
+    'text_encoder/model.safetensors', 'text_encoder/config.json',
+    'text_encoder_2/config.json', 'text_encoder_2/model.safetensors.index.json',
+    'tokenizer/merges.txt', 'tokenizer/special_tokens_map.json', 'tokenizer/tokenizer_config.json',
+    'tokenizer/vocab.json', 'tokenizer_2/special_tokens_map.json', 'tokenizer_2/spiece.model',
+    'tokenizer_2/tokenizer.json', 'tokenizer_2/tokenizer_config.json',
+)
+_TEXT_SHAPES = ((1, 256, 4096), (1, 768))
+_PROMPT_BYTES = 32 + 2 * (256 * 4096 + 768)
+
+
+def _deps_ready():
+    try:
+        for requirement in REQUIREMENTS.split():
+            name, version = requirement.split('==')
+            if metadata.version(name) != version:
+                return False
+        return True
+    except metadata.PackageNotFoundError:
+        return False
 
 
 def prepare():
@@ -10,8 +56,10 @@ def prepare():
     if not torch.cuda.is_available():
         raise RuntimeError('CUDA недоступна. Виберіть середовище з GPU та повторіть запуск.')
     if _state.get('deps') != REQUIREMENTS:
-        _set_stage('Встановлення бібліотек…')
-        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', *REQUIREMENTS.split()])
+        if not _deps_ready():
+            _set_stage('Встановлення бібліотек…')
+            subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check',
+                                   '--no-input', '-q', *REQUIREMENTS.split()])
         _state['deps'] = REQUIREMENTS
     return torch.cuda.get_device_name(0)
 
@@ -21,7 +69,7 @@ def resolve_seed(seed):
 
 
 _kadr_stage_t0 = [time.monotonic()]
-_kadr_dl_repo = ['']
+_kadr_dl_repos = [()]
 _kadr_dl_total_mb = [0]
 
 def _scan_hf_cache_mb(repo_id):
@@ -50,8 +98,8 @@ def _scan_hf_cache_mb(repo_id):
     except Exception:
         return 0
 
-def _set_stage(label, dl_repo='', dl_total_mb=0):
-    _kadr_dl_repo[0] = dl_repo
+def _set_stage(label, dl_repos=(), dl_total_mb=0):
+    _kadr_dl_repos[0] = dl_repos
     _kadr_dl_total_mb[0] = int(dl_total_mb)
     _kadr_stage_t0[0] = time.monotonic()
     print('KADR_STAGE:' + label, flush=True)
@@ -59,11 +107,156 @@ def _set_stage(label, dl_repo='', dl_total_mb=0):
 def _kadr_heartbeat(stop):
     while not stop.wait(2.0):
         elapsed = int(time.monotonic() - _kadr_stage_t0[0])
-        if _kadr_dl_repo[0] and _kadr_dl_total_mb[0] > 0:
-            done_mb = _scan_hf_cache_mb(_kadr_dl_repo[0])
+        if _kadr_dl_repos[0] and _kadr_dl_total_mb[0] > 0:
+            done_mb = sum(_scan_hf_cache_mb(repo) for repo in _kadr_dl_repos[0])
             print(f'KADR_DL:{done_mb}:{_kadr_dl_total_mb[0]}:{elapsed}', flush=True)
         else:
             print(f'KADR_HB:{elapsed}', flush=True)
+
+
+def _prompt_path(directory, prompt):
+    key = hashlib.sha256(f'kadr-bf16-v1:{_MODEL_REV}:256:{prompt}'.encode()).hexdigest()
+    return Path(directory) / f'kadr_pe_{key}.bin'
+
+
+def _read_prompt(path):
+    """Фіксований формат без виконуваної десеріалізації. Два тензори BF16 без втрат."""
+    import torch
+    try:
+        if path.stat().st_size != _PROMPT_BYTES:
+            return None
+        with path.open('rb') as stream:
+            digest = stream.read(32)
+            payload = bytearray(stream.read(_PROMPT_BYTES - 32))
+        if len(payload) != _PROMPT_BYTES - 32 or digest != hashlib.sha256(path.name.encode() + payload).digest():
+            return None
+        flat = torch.frombuffer(payload, dtype=torch.bfloat16)
+        if not torch.isfinite(flat).all().item():
+            return None
+        return flat[:-768].view(_TEXT_SHAPES[0]), flat[-768:].view(_TEXT_SHAPES[1])
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _write_prompt(path, tensors):
+    import torch
+    if tuple(tuple(t.shape) for t in tensors) != _TEXT_SHAPES:
+        return False
+    if any(t.dtype != torch.bfloat16 or not torch.isfinite(t).all().item() for t in tensors):
+        return False
+    data = b''.join(t.contiguous().view(torch.uint8).numpy().tobytes() for t in tensors)
+    tmp = path.with_suffix('.tmp')
+    try:
+        tmp.write_bytes(hashlib.sha256(path.name.encode() + data).digest() + data)
+        tmp.replace(path)
+        return True
+    except OSError:
+        return False
+
+
+def _encode_prompt(factory, directory, prompt, device):
+    import torch
+    encoder = factory.from_pretrained(
+        directory, transformer=None, vae=None, torch_dtype=torch.bfloat16, local_files_only=True
+    )
+    encoder.text_encoder.to(device)
+    if not getattr(encoder.text_encoder_2, 'is_loaded_in_4bit', False):
+        encoder.text_encoder_2.to(device)
+    with torch.no_grad():
+        text, pooled, _ = encoder.encode_prompt(
+            prompt=prompt, prompt_2=prompt, device=device, max_sequence_length=256
+        )
+    return text.detach().cpu(), pooled.detach().cpu()
+
+
+def _prepare_pipeline(cfg, dtype, device):
+    import torch
+    prompt = cfg['prompt']
+    prompts = _state.setdefault('prompts', {})
+    path = _prompt_path(cfg['_cache_dir'], prompt) if cfg.get('_cache_dir') else None
+    source = 'memory'
+    if prompt not in prompts and path is not None:
+        tensors = _read_prompt(path)
+        if tensors is not None:
+            source = 'disk'
+            _remember_prompt(prompts, prompt, tensors)
+
+    need_text = prompt not in prompts
+    if not need_text and path is not None:
+        if source == 'disk' or path.is_file() or _write_prompt(path, prompts[prompt]):
+            print('KADR_PROMPT:ready', flush=True)
+    if not need_text and _state.get('precision') == dtype and 'pipe' in _state:
+        print(f'KADR_INFO:prompt={source} pipeline=memory', flush=True)
+        return _state['pipe'], prompts[prompt]
+
+    from huggingface_hub import hf_hub_download
+
+    token = cfg.get('hf_token') or False
+    parts = _TEXT_FILES + _PIPE_FILES if need_text else _PIPE_FILES
+    started = time.monotonic()
+    _set_stage('Завантаження FLUX і кодерів…' if need_text else 'Завантаження FLUX без кодерів…',
+               (_MODEL_REPO, _GGUF_REPO), (6977590706 + (6579705740 if need_text else 0)) // (1024 * 1024))
+    # Один потік завантажує GGUF. Інші одразу беруть найбільші частини T5.
+    pool = ThreadPoolExecutor(max_workers=3)
+    try:
+        gguf = pool.submit(hf_hub_download, _GGUF_REPO, filename=_GGUF_FILE, revision=_GGUF_REV, token=token)
+        files = [pool.submit(hf_hub_download, _MODEL_REPO, filename=name, revision=_MODEL_REV, token=token)
+                 for name in parts]
+        # Імпорт diffusers та кодування опису перекриваються із завантаженням GGUF.
+        from diffusers import FluxFillPipeline, FluxTransformer2DModel, GGUFQuantizationConfig
+        paths = [job.result() for job in files]
+        directory = os.path.dirname(paths[parts.index('model_index.json')])
+        if _state.pop('pipe', None) is not None:
+            gc.collect()
+            torch.cuda.empty_cache()
+        if need_text:
+            _set_stage('Кодування опису (T5 і CLIP)…')
+            encode_start = time.monotonic()
+            tensors = _encode_prompt(FluxFillPipeline, directory, prompt, device)
+            _remember_prompt(prompts, prompt, tensors)
+            source = 'encoded'
+            if path is not None and _write_prompt(path, tensors):
+                print('KADR_PROMPT:written', flush=True)
+            gc.collect()
+            torch.cuda.empty_cache()
+            print(f'KADR_INFO:encode={time.monotonic() - encode_start:.2f}s', flush=True)
+            if not gguf.done():
+                _set_stage('Завантаження FLUX GGUF…', (_GGUF_REPO,), 6809920800 // (1024 * 1024))
+        gguf_path = gguf.result()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    load_start = time.monotonic()
+    _set_stage('Завантаження FLUX.1-Fill у GPU…')
+    with open(os.path.join(directory, 'transformer', 'config.json')) as f:
+        config = json.load(f)
+    config.pop('quantization_config', None)
+    os.makedirs('/tmp/kadr_flux_fill_cfg', exist_ok=True)
+    with open('/tmp/kadr_flux_fill_cfg/config.json', 'w') as f:
+        json.dump(config, f)
+    transformer = FluxTransformer2DModel.from_single_file(
+        gguf_path, config='/tmp/kadr_flux_fill_cfg',
+        quantization_config=GGUFQuantizationConfig(compute_dtype=dtype), torch_dtype=dtype
+    )
+    pipe = FluxFillPipeline.from_pretrained(
+        directory, transformer=transformer, text_encoder=None, text_encoder_2=None,
+        tokenizer=None, tokenizer_2=None, torch_dtype=dtype, local_files_only=True
+    )
+    pipe.to(device)
+    if hasattr(pipe, 'enable_vae_slicing'):
+        pipe.enable_vae_slicing()
+    if hasattr(pipe, 'enable_vae_tiling'):
+        pipe.enable_vae_tiling()
+    _state.update(pipe=pipe, precision=dtype)
+    print(f'KADR_INFO:prompt={source} files_and_encode={load_start - started:.2f}s '
+          f'load={time.monotonic() - load_start:.2f}s', flush=True)
+    return pipe, prompts[prompt]
+
+
+def _remember_prompt(prompts, prompt, tensors):
+    if len(prompts) >= 16:
+        prompts.pop(next(iter(prompts)))
+    prompts[prompt] = tensors
 
 
 class _MixedPrecisionError(RuntimeError):
@@ -154,13 +347,6 @@ def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda', *,
     import numpy as np
     import torch
     from PIL import Image
-    from huggingface_hub import hf_hub_download, snapshot_download
-    from diffusers import FluxFillPipeline, FluxTransformer2DModel, GGUFQuantizationConfig
-
-    token = _kadr_cfg.get('hf_token') or False
-    _prompt = _kadr_cfg['prompt']
-    _kadr_flux_prompt_cache = _state.setdefault('prompts', {})
-    _kadr_flux_dir = _state.setdefault('files', {})
     _w, _h = int(_kadr_cfg['width']), int(_kadr_cfg['height'])
     if _w % 16 or _h % 16 or not (256 <= _w <= 1536 and 256 <= _h <= 1536):
         raise ValueError('Розміри мають бути кратними 16 у межах 256–1536.')
@@ -169,90 +355,7 @@ def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda', *,
     _mask = mask.convert('L').resize((_w, _h), Image.Resampling.NEAREST)
     _gen = torch.Generator(device=_kadr_device).manual_seed(seed)
 
-    if 'dir' not in _kadr_flux_dir or not os.path.isdir(_kadr_flux_dir['dir']):
-        _set_stage('Завантаження T5/VAE FLUX.1-Fill…', 'CutePickle/FLUX.1-Fill-dev-nf4', 6900)
-        _kadr_flux_dir['dir'] = snapshot_download(
-            'CutePickle/FLUX.1-Fill-dev-nf4',
-            token=token, ignore_patterns=['transformer/*.safetensors']
-        )
-    _local_dir = _kadr_flux_dir['dir']
-
-    if 'gguf' not in _kadr_flux_dir or not os.path.isfile(_kadr_flux_dir['gguf']):
-        _set_stage('Завантаження FLUX.1-Fill GGUF…', 'YarvixPA/FLUX.1-Fill-dev-GGUF', 6900)
-        _kadr_flux_dir['gguf'] = hf_hub_download(
-            'YarvixPA/FLUX.1-Fill-dev-GGUF',
-            token=token, filename='flux1-fill-dev-Q4_K_S.gguf'
-        )
-    _gguf_path = _kadr_flux_dir['gguf']
-
-    if _state.get('precision') != _flux_dtype or _prompt not in _kadr_flux_prompt_cache:
-        # Пайплайн зберігається тільки у кеші між викликами.
-        _state.pop('pipe', None)
-        gc.collect()
-        torch.cuda.empty_cache()
-
-    if _prompt not in _kadr_flux_prompt_cache:
-        _set_stage('Кодування промпту (T5-XXL)…')
-        _enc_pipe = FluxFillPipeline.from_pretrained(
-            _local_dir,
-            transformer=None,
-            vae=None,
-            torch_dtype=torch.bfloat16,
-            local_files_only=True
-        )
-        _enc_pipe.text_encoder.to(_kadr_device)
-        if not getattr(_enc_pipe.text_encoder_2, 'is_loaded_in_4bit', False):
-            _enc_pipe.text_encoder_2.to(_kadr_device)
-        with torch.no_grad():
-            _pe, _ppe, _ = _enc_pipe.encode_prompt(
-                prompt=_prompt,
-                prompt_2=_prompt,
-                device=_kadr_device,
-                max_sequence_length=256
-            )
-        if len(_kadr_flux_prompt_cache) >= 16:
-            _kadr_flux_prompt_cache.pop(next(iter(_kadr_flux_prompt_cache)))
-        _kadr_flux_prompt_cache[_prompt] = (_pe.detach().cpu(), _ppe.detach().cpu())
-        del _enc_pipe, _pe, _ppe
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-    if 'pipe' not in _state:
-        _set_stage('Завантаження FLUX.1-Fill у GPU…')
-        os.makedirs('/tmp/kadr_flux_fill_cfg', exist_ok=True)
-        with open(os.path.join(_local_dir, 'transformer', 'config.json'), 'r') as _f:
-            _tcfg = json.load(_f)
-        _tcfg.pop('quantization_config', None)
-        with open('/tmp/kadr_flux_fill_cfg/config.json', 'w') as _f:
-            json.dump(_tcfg, _f)
-        _tr = FluxTransformer2DModel.from_single_file(
-            _gguf_path,
-            config='/tmp/kadr_flux_fill_cfg',
-            quantization_config=GGUFQuantizationConfig(compute_dtype=_flux_dtype),
-            torch_dtype=_flux_dtype
-        )
-        _pipe = FluxFillPipeline.from_pretrained(
-            _local_dir,
-            transformer=_tr,
-            text_encoder=None,
-            text_encoder_2=None,
-            tokenizer=None,
-            tokenizer_2=None,
-            torch_dtype=_flux_dtype,
-            local_files_only=True
-        )
-        if torch.cuda.is_available():
-            _pipe.to(_kadr_device)
-        if hasattr(_pipe, 'enable_vae_slicing'):
-            _pipe.enable_vae_slicing()
-        if hasattr(_pipe, 'enable_vae_tiling'):
-            _pipe.enable_vae_tiling()
-
-        _state['pipe'] = _pipe
-        _state['precision'] = _flux_dtype
-
-    _pipe = _state['pipe']
+    _pipe, (_pe_cpu, _ppe_cpu) = _prepare_pipeline(_kadr_cfg, _flux_dtype, _kadr_device)
     _started = time.monotonic()
     _step_t = [_started]
     print(f'KADR_STEP:0/{_steps}:0.00', flush=True)
@@ -266,7 +369,6 @@ def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda', *,
         print(f'KADR_STEP:{step_idx + 1}/{_steps}:{_dt:.2f}', flush=True)
         return callback_kwargs
 
-    _pe_cpu, _ppe_cpu = _kadr_flux_prompt_cache[_prompt]
     _in_np = np.array(_img).copy()
     _mask_np = np.array(_mask)
     _unmasked = _in_np[_mask_np <= 127]
@@ -315,10 +417,13 @@ def _kadr_main(encoded):
     stop = threading.Event()
     heartbeat = threading.Thread(target=_kadr_heartbeat, args=(stop,), daemon=True)
     heartbeat.start()
+    started = time.monotonic()
     try:
         gpu = prepare()
+        print(f'KADR_INFO:dependencies={time.monotonic() - started:.2f}s', flush=True)
         from PIL import Image
         cfg = json.loads(base64.b64decode(encoded))
+        cfg['_cache_dir'] = '/content'
         with Image.open('/content/kadr_in.png') as image, Image.open('/content/kadr_mask.png') as mask:
             result = run_flux(cfg, image, mask)
         _set_stage('Збереження PNG на Colab…')
