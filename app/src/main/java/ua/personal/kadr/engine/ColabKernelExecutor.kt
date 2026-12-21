@@ -436,7 +436,7 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
         }.toString()
 
         val script = buildOutpaintScript(configJson)
-        val modelLabel = if (model == "flux_fill") "FLUX.1-Fill NF4" else "RealVisXL Outpaint"
+        val modelLabel = if (model == "flux_fill") "FLUX.1-Fill GGUF" else "RealVisXL Outpaint"
         val gpuNameRef = AtomicReference(updatedSession.accelerator.ifBlank { "T4" })
         val currentStageRef = AtomicReference("Запуск скрипта на Colab…")
         val inStepsRef = AtomicBoolean(false)
@@ -656,36 +656,38 @@ try:
     else:
         os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
 
-    if not globals().get('_kadr_deps_v4'):
+    if not globals().get('_kadr_deps_v5'):
         _set_stage('Встановлення бібліотек…')
         subprocess.check_call([
             sys.executable, '-m', 'pip', 'install', '-q', '--upgrade',
             'diffusers', 'transformers', 'accelerate', 'safetensors', 'pillow',
-            'bitsandbytes', 'sentencepiece', 'protobuf', 'hf-xet', 'hf_transfer'
+            'bitsandbytes', 'sentencepiece', 'protobuf', 'gguf', 'hf-xet', 'hf_transfer'
         ])
-        globals()['_kadr_deps_v4'] = True
+        globals()['_kadr_deps_v5'] = True
 
     import numpy as np
     import torch
     from PIL import Image
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import hf_hub_download, snapshot_download
 
     _kadr_device = 'cuda' if torch.cuda.is_available() else 'cpu'
     _kadr_gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'
+    _has_bf16 = torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8
+    _flux_dtype = torch.bfloat16 if _has_bf16 else torch.float16
     _kadr_model = _kadr_cfg.get('model') or 'flux_fill'
     _prompt = _kadr_cfg['prompt']
     _kadr_pipes = globals().setdefault('_kadr_pipes', {})
     _kadr_flux_prompt_cache = globals().setdefault('_kadr_flux_prompt_cache', {})
     _kadr_flux_dir = globals().setdefault('_kadr_flux_dir', {})
 
-    if globals().get('_kadr_worker_ver') != 5:
+    if globals().get('_kadr_worker_ver') != 6:
         for _k in list(_kadr_pipes.keys()):
             del _kadr_pipes[_k]
         _kadr_flux_prompt_cache.clear()
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        globals()['_kadr_worker_ver'] = 5
+        globals()['_kadr_worker_ver'] = 6
 
     _w = int(_kadr_cfg['width'])
     _h = int(_kadr_cfg['height'])
@@ -698,11 +700,22 @@ try:
         _gen = _gen.manual_seed(_seed)
 
     if _kadr_model == 'flux_fill':
-        from diffusers import FluxFillPipeline
+        from diffusers import FluxFillPipeline, FluxTransformer2DModel, GGUFQuantizationConfig
         if 'dir' not in _kadr_flux_dir or not os.path.isdir(_kadr_flux_dir['dir']):
-            _set_stage('Завантаження FLUX.1-Fill NF4…', 'CutePickle/FLUX.1-Fill-dev-nf4', 13780)
-            _kadr_flux_dir['dir'] = snapshot_download('CutePickle/FLUX.1-Fill-dev-nf4')
+            _set_stage('Завантаження T5/VAE FLUX.1-Fill…', 'CutePickle/FLUX.1-Fill-dev-nf4', 6900)
+            _kadr_flux_dir['dir'] = snapshot_download(
+                'CutePickle/FLUX.1-Fill-dev-nf4',
+                ignore_patterns=['transformer/*.safetensors']
+            )
         _local_dir = _kadr_flux_dir['dir']
+
+        if 'gguf' not in _kadr_flux_dir or not os.path.isfile(_kadr_flux_dir['gguf']):
+            _set_stage('Завантаження FLUX.1-Fill GGUF…', 'YarvixPA/FLUX.1-Fill-dev-GGUF', 6900)
+            _kadr_flux_dir['gguf'] = hf_hub_download(
+                'YarvixPA/FLUX.1-Fill-dev-GGUF',
+                filename='flux1-fill-dev-Q4_K_S.gguf'
+            )
+        _gguf_path = _kadr_flux_dir['gguf']
 
         if _prompt not in _kadr_flux_prompt_cache:
             if _kadr_pipes:
@@ -742,21 +755,39 @@ try:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             _set_stage('Завантаження FLUX.1-Fill у GPU…')
+            os.makedirs('/tmp/kadr_flux_fill_cfg', exist_ok=True)
+            with open(os.path.join(_local_dir, 'transformer', 'config.json'), 'r') as _f:
+                _tcfg = json.load(_f)
+            _tcfg.pop('quantization_config', None)
+            with open('/tmp/kadr_flux_fill_cfg/config.json', 'w') as _f:
+                json.dump(_tcfg, _f)
+            _tr = FluxTransformer2DModel.from_single_file(
+                _gguf_path,
+                config='/tmp/kadr_flux_fill_cfg',
+                quantization_config=GGUFQuantizationConfig(compute_dtype=_flux_dtype),
+                dtype=_flux_dtype
+            )
             _pipe = FluxFillPipeline.from_pretrained(
                 _local_dir,
+                transformer=_tr,
                 text_encoder=None,
                 text_encoder_2=None,
                 tokenizer=None,
                 tokenizer_2=None,
-                dtype=torch.bfloat16,
+                dtype=_flux_dtype,
                 local_files_only=True
             )
             if torch.cuda.is_available():
-                _pipe.vae.to(_kadr_device)
+                _pipe.to(_kadr_device)
             if hasattr(_pipe, 'enable_vae_slicing'):
                 _pipe.enable_vae_slicing()
             if hasattr(_pipe, 'enable_vae_tiling'):
                 _pipe.enable_vae_tiling()
+            try:
+                from diffusers.hooks import apply_first_block_cache, FirstBlockCacheConfig
+                apply_first_block_cache(_pipe.transformer, FirstBlockCacheConfig(threshold=0.08))
+            except Exception as _fbc_err:
+                print(f'KADR_INFO:FBCache skipped: {_fbc_err}', flush=True)
             _kadr_pipes['flux_fill'] = _pipe
 
         _pipe = _kadr_pipes['flux_fill']
@@ -778,8 +809,8 @@ try:
         _flux_img = Image.fromarray(_in_np)
         _out = _pipe(
             prompt=None,
-            prompt_embeds=_pe_cpu.to(_kadr_device, dtype=torch.bfloat16),
-            pooled_prompt_embeds=_ppe_cpu.to(_kadr_device, dtype=torch.bfloat16),
+            prompt_embeds=_pe_cpu.to(_kadr_device, dtype=_flux_dtype),
+            pooled_prompt_embeds=_ppe_cpu.to(_kadr_device, dtype=_flux_dtype),
             image=_flux_img,
             mask_image=_mask,
             height=_h,
@@ -789,6 +820,8 @@ try:
             generator=_gen,
             callback_on_step_end=_on_step
         ).images[0]
+        if float(np.asarray(_out).std()) < 0.5:
+            raise RuntimeError('FP16 overflow (чорний кадр) — перемкніться на RealVisXL або зменшіть роздільність')
     else:
         if _kadr_model not in _kadr_pipes:
             for _k in list(_kadr_pipes.keys()):

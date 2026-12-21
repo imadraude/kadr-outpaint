@@ -209,7 +209,7 @@ class GenerationService : Service() {
         }
 
         val modelLabel = if (s.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"
-        val steps = if (s.stepsOverride > 0) s.stepsOverride else 28
+        val steps = if (s.stepsOverride > 0) s.stepsOverride else if (s.remoteModel == "flux_fill") 20 else 28
         val prompt = s.userPrompt.trim().ifEmpty {
             "seamless natural continuation of the background and scene, matching lighting, colors and perspective, photorealistic, high detail"
         }
@@ -383,7 +383,7 @@ class GenerationService : Service() {
         }
 
         val modelLabel = if (s.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"
-        val steps = if (s.stepsOverride > 0) s.stepsOverride else 28
+        val steps = if (s.stepsOverride > 0) s.stepsOverride else if (s.remoteModel == "flux_fill") 20 else 28
         val prompt = s.userPrompt.trim().ifEmpty {
             "seamless natural continuation of the background and scene, matching lighting, colors and perspective, photorealistic, high detail"
         }
