@@ -605,17 +605,26 @@ _kadr_dl_total_mb = [0]
 
 def _scan_hf_cache_mb(repo_id):
     try:
-        blobs = os.path.join(
-            os.path.expanduser('~'), '.cache', 'huggingface', 'hub',
-            'models--' + repo_id.replace('/', '--'), 'blobs'
-        )
-        if not os.path.isdir(blobs):
+        from huggingface_hub import constants as _hfc
+        cache_root = getattr(_hfc, 'HF_HUB_CACHE', os.path.join(os.path.expanduser('~'), '.cache', 'huggingface', 'hub'))
+        repo_dir = os.path.join(cache_root, 'models--' + repo_id.replace('/', '--'))
+        if not os.path.isdir(repo_dir):
             return 0
+        seen = set()
         total = 0
-        for name in os.listdir(blobs):
-            p = os.path.join(blobs, name)
-            if os.path.isfile(p) and not os.path.islink(p):
-                total += os.path.getsize(p)
+        for root, _dirs, files in os.walk(repo_dir):
+            for name in files:
+                p = os.path.join(root, name)
+                if os.path.islink(p):
+                    continue
+                try:
+                    st = os.stat(p)
+                    if st.st_ino in seen:
+                        continue
+                    seen.add(st.st_ino)
+                    total += st.st_size
+                except OSError:
+                    pass
         return int(total // (1024 * 1024))
     except Exception:
         return 0
@@ -644,6 +653,8 @@ try:
     os.environ['HF_HUB_ENABLE_HF_TRANSFER'] = '1'
     if _kadr_cfg.get('hf_token'):
         os.environ['HF_TOKEN'] = _kadr_cfg['hf_token']
+    else:
+        os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
 
     if not globals().get('_kadr_deps_v4'):
         _set_stage('Встановлення бібліотек…')
@@ -662,55 +673,143 @@ try:
     _kadr_device = 'cuda' if torch.cuda.is_available() else 'cpu'
     _kadr_gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'
     _kadr_model = _kadr_cfg.get('model') or 'flux_fill'
+    _prompt = _kadr_cfg['prompt']
     _kadr_pipes = globals().setdefault('_kadr_pipes', {})
+    _kadr_flux_prompt_cache = globals().setdefault('_kadr_flux_prompt_cache', {})
+    _kadr_flux_dir = globals().setdefault('_kadr_flux_dir', {})
 
-    if globals().get('_kadr_worker_ver') != 4:
+    if globals().get('_kadr_worker_ver') != 5:
         for _k in list(_kadr_pipes.keys()):
             del _kadr_pipes[_k]
+        _kadr_flux_prompt_cache.clear()
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        globals()['_kadr_worker_ver'] = 4
+        globals()['_kadr_worker_ver'] = 5
 
-    if _kadr_model not in _kadr_pipes:
-        for _k in list(_kadr_pipes.keys()):
-            del _kadr_pipes[_k]
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+    _w = int(_kadr_cfg['width'])
+    _h = int(_kadr_cfg['height'])
+    _steps = int(_kadr_cfg['steps'])
+    _img = Image.open('/content/kadr_in.png').convert('RGB').resize((_w, _h))
+    _mask = Image.open('/content/kadr_mask.png').convert('L').resize((_w, _h))
+    _gen = torch.Generator(device=_kadr_device)
+    _seed = int(_kadr_cfg.get('seed', -1))
+    if _seed >= 0:
+        _gen = _gen.manual_seed(_seed)
 
-        if _kadr_model == 'flux_fill':
+    if _kadr_model == 'flux_fill':
+        from diffusers import FluxFillPipeline
+        if 'dir' not in _kadr_flux_dir or not os.path.isdir(_kadr_flux_dir['dir']):
             _set_stage('Завантаження FLUX.1-Fill NF4…', 'CutePickle/FLUX.1-Fill-dev-nf4', 13780)
-            _local_dir = snapshot_download('CutePickle/FLUX.1-Fill-dev-nf4')
-            _set_stage('Завантаження ваг у GPU…')
-            from diffusers import FluxFillPipeline
-            _pipe = FluxFillPipeline.from_pretrained(
+            _kadr_flux_dir['dir'] = snapshot_download('CutePickle/FLUX.1-Fill-dev-nf4')
+        _local_dir = _kadr_flux_dir['dir']
+
+        if _prompt not in _kadr_flux_prompt_cache:
+            if _kadr_pipes:
+                for _k in list(_kadr_pipes.keys()):
+                    del _kadr_pipes[_k]
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            _set_stage('Кодування промпту (T5-XXL)…')
+            _enc_pipe = FluxFillPipeline.from_pretrained(
                 _local_dir,
-                torch_dtype=torch.bfloat16,
+                transformer=None,
+                vae=None,
+                dtype=torch.bfloat16,
                 local_files_only=True
             )
-            _set_stage('Підготовка FLUX.1-Fill на GPU…')
+            _enc_pipe.text_encoder.to(_kadr_device)
+            with torch.no_grad():
+                _pe, _ppe, _ = _enc_pipe.encode_prompt(
+                    prompt=_prompt,
+                    prompt_2=_prompt,
+                    device=_kadr_device,
+                    max_sequence_length=256
+                )
+            if len(_kadr_flux_prompt_cache) >= 16:
+                _kadr_flux_prompt_cache.pop(next(iter(_kadr_flux_prompt_cache)))
+            _kadr_flux_prompt_cache[_prompt] = (_pe.detach().cpu(), _ppe.detach().cpu())
+            del _enc_pipe, _pe, _ppe
+            gc.collect()
             if torch.cuda.is_available():
-                _pipe.enable_model_cpu_offload()
+                torch.cuda.empty_cache()
+
+        if 'flux_fill' not in _kadr_pipes:
+            for _k in list(_kadr_pipes.keys()):
+                del _kadr_pipes[_k]
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            _set_stage('Завантаження FLUX.1-Fill у GPU…')
+            _pipe = FluxFillPipeline.from_pretrained(
+                _local_dir,
+                text_encoder=None,
+                text_encoder_2=None,
+                tokenizer=None,
+                tokenizer_2=None,
+                dtype=torch.bfloat16,
+                local_files_only=True
+            )
+            if torch.cuda.is_available():
+                _pipe.vae.to(_kadr_device)
             if hasattr(_pipe, 'enable_vae_slicing'):
                 _pipe.enable_vae_slicing()
             if hasattr(_pipe, 'enable_vae_tiling'):
                 _pipe.enable_vae_tiling()
-        else:
+            _kadr_pipes['flux_fill'] = _pipe
+
+        _pipe = _kadr_pipes['flux_fill']
+        _kadr_in_steps[0] = True
+        _step_t = [time.monotonic()]
+        print(f'KADR_STEP:0/{_steps}:0.00', flush=True)
+
+        def _on_step(pipe, step_idx, timestep, callback_kwargs):
+            _now = time.monotonic()
+            _dt = _now - _step_t[0]
+            _step_t[0] = _now
+            print(f'KADR_STEP:{step_idx + 1}/{_steps}:{_dt:.2f}', flush=True)
+            return callback_kwargs
+
+        _pe_cpu, _ppe_cpu = _kadr_flux_prompt_cache[_prompt]
+        _in_np = np.array(_img)
+        _mask_np = np.array(_mask)
+        _in_np[_mask_np > 127] = 0
+        _flux_img = Image.fromarray(_in_np)
+        _out = _pipe(
+            prompt=None,
+            prompt_embeds=_pe_cpu.to(_kadr_device, dtype=torch.bfloat16),
+            pooled_prompt_embeds=_ppe_cpu.to(_kadr_device, dtype=torch.bfloat16),
+            image=_flux_img,
+            mask_image=_mask,
+            height=_h,
+            width=_w,
+            num_inference_steps=_steps,
+            guidance_scale=30.0,
+            generator=_gen,
+            callback_on_step_end=_on_step
+        ).images[0]
+    else:
+        if _kadr_model not in _kadr_pipes:
+            for _k in list(_kadr_pipes.keys()):
+                del _kadr_pipes[_k]
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             from diffusers import AutoencoderKL, DPMSolverMultistepScheduler, StableDiffusionXLControlNetUnionInpaintPipeline
             from diffusers.models.controlnets.controlnet_union import ControlNetUnionModel
             _set_stage('Завантаження ControlNet ProMax (1/3)…', 'brad-twinkl/controlnet-union-sdxl-1.0-promax', 2500)
             _cnet_dir = snapshot_download('brad-twinkl/controlnet-union-sdxl-1.0-promax')
             _cnet = ControlNetUnionModel.from_pretrained(
                 _cnet_dir,
-                torch_dtype=torch.float16,
+                dtype=torch.float16,
                 local_files_only=True
             )
             _set_stage('Завантаження SDXL VAE (2/3)…', 'madebyollin/sdxl-vae-fp16-fix', 340)
             _vae_dir = snapshot_download('madebyollin/sdxl-vae-fp16-fix')
             _vae = AutoencoderKL.from_pretrained(
                 _vae_dir,
-                torch_dtype=torch.float16,
+                dtype=torch.float16,
                 local_files_only=True
             )
             _set_stage('Завантаження RealVisXL V5.0 (3/3)…', 'SG161222/RealVisXL_V5.0', 6900)
@@ -718,7 +817,7 @@ try:
                 'SG161222/RealVisXL_V5.0',
                 controlnet=_cnet,
                 vae=_vae,
-                torch_dtype=torch.float16,
+                dtype=torch.float16,
                 variant='fp16'
             )
             _set_stage('Підготовка пайплайна на GPU…')
@@ -731,48 +830,20 @@ try:
                 _pipe.enable_model_cpu_offload()
             if hasattr(_pipe, 'enable_vae_slicing'):
                 _pipe.enable_vae_slicing()
-        _kadr_pipes[_kadr_model] = _pipe
+            _kadr_pipes[_kadr_model] = _pipe
 
-    _pipe = _kadr_pipes[_kadr_model]
-    _w = int(_kadr_cfg['width'])
-    _h = int(_kadr_cfg['height'])
-    _steps = int(_kadr_cfg['steps'])
-    _img = Image.open('/content/kadr_in.png').convert('RGB').resize((_w, _h))
-    _mask = Image.open('/content/kadr_mask.png').convert('L').resize((_w, _h))
-    _gen = torch.Generator(device=_kadr_device)
-    _seed = int(_kadr_cfg.get('seed', -1))
-    if _seed >= 0:
-        _gen = _gen.manual_seed(_seed)
+        _pipe = _kadr_pipes[_kadr_model]
+        _kadr_in_steps[0] = True
+        _step_t = [time.monotonic()]
+        print(f'KADR_STEP:0/{_steps}:0.00', flush=True)
 
-    _kadr_in_steps[0] = True
-    _step_t = [time.monotonic()]
-    print(f'KADR_STEP:0/{_steps}:0.00', flush=True)
+        def _on_step(pipe, step_idx, timestep, callback_kwargs):
+            _now = time.monotonic()
+            _dt = _now - _step_t[0]
+            _step_t[0] = _now
+            print(f'KADR_STEP:{step_idx + 1}/{_steps}:{_dt:.2f}', flush=True)
+            return callback_kwargs
 
-    def _on_step(pipe, step_idx, timestep, callback_kwargs):
-        _now = time.monotonic()
-        _dt = _now - _step_t[0]
-        _step_t[0] = _now
-        print(f'KADR_STEP:{step_idx + 1}/{_steps}:{_dt:.2f}', flush=True)
-        return callback_kwargs
-
-    if _kadr_model == 'flux_fill':
-        _in_np = np.array(_img)
-        _mask_np = np.array(_mask)
-        _in_np[_mask_np > 127] = 0
-        _flux_img = Image.fromarray(_in_np)
-        _out = _pipe(
-            prompt=_kadr_cfg['prompt'],
-            image=_flux_img,
-            mask_image=_mask,
-            height=_h,
-            width=_w,
-            num_inference_steps=_steps,
-            guidance_scale=30.0,
-            max_sequence_length=256,
-            generator=_gen,
-            callback_on_step_end=_on_step
-        ).images[0]
-    else:
         _cnet_np = np.array(_img)
         _mask_np = np.array(_mask)
         _cnet_np[_mask_np > 127] = 0
@@ -781,7 +852,7 @@ try:
         _neg_extra = 'extra object, hat on head, floating object, artifacts'
         _neg = f'{_neg_base}, {_neg_extra}' if _neg_base else _neg_extra
         _out = _pipe(
-            prompt=_kadr_cfg['prompt'],
+            prompt=_prompt,
             negative_prompt=_neg,
             image=_img,
             mask_image=_mask,
