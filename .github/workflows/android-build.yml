@@ -54,14 +54,18 @@ jobs:
           DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
         run: |
           if [ -n "$DEBUG_KEYSTORE_B64" ]; then
-            mkdir -p "$HOME/.android"
-            printf '%s' "$DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+            mkdir -p "$HOME/.android" "$RUNNER_TEMP"
+            printf '%s' "$DEBUG_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/debug.keystore"
+            cp -f "$RUNNER_TEMP/debug.keystore" "$HOME/.android/debug.keystore"
+            echo "KADR_DEBUG_KEYSTORE=$RUNNER_TEMP/debug.keystore" >> "$GITHUB_ENV"
+            keytool -list -v -keystore "$RUNNER_TEMP/debug.keystore" -storepass android -alias androiddebugkey | grep -E "SHA256:" || true
           fi
 
       - name: Run unit tests and assemble debug APK
         run: |
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleDebug --no-daemon
+          keytool -printcert -jarfile app/build/outputs/apk/debug/app-debug.apk | grep -E "SHA256:" || true
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4

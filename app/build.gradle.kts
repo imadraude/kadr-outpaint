@@ -19,6 +19,18 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val customKs = System.getenv("KADR_DEBUG_KEYSTORE")
+            if (!customKs.isNullOrBlank() && file(customKs).exists()) {
+                storeFile = file(customKs)
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
