@@ -71,16 +71,14 @@ object RemoteOutpaintClient {
     fun runOutpaint(
         baseUrl: String,
         token: String,
-        model: String,
         inputBitmap: Bitmap,
         maskGray: ByteArray?,
         width: Int,
         height: Int,
         prompt: String,
-        negativePrompt: String,
         steps: Int,
         seed: Long,
-        useGreenBorder: Boolean,
+        hasCustomPrompt: Boolean,
         onConnection: (HttpURLConnection?) -> Unit
     ): Bitmap {
         val clean = normalizeBaseUrl(baseUrl)
@@ -97,19 +95,18 @@ object RemoteOutpaintClient {
             put("image_b64", imageB64)
             if (maskB64 != null) put("mask_b64", maskB64)
             put("prompt", prompt)
-            put("negative_prompt", negativePrompt)
             put("width", width)
             put("height", height)
             put("steps", steps)
             put("seed", seed)
-            put("model", model)
-            put("use_green_border", useGreenBorder)
+            put("model", "flux_fill")
+            put("has_custom_prompt", hasCustomPrompt)
         }
         val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
 
         var conn: HttpURLConnection? = null
         try {
-            conn = openConnection("$clean/v1/outpaint", token, "POST", connectMs = 15_000, readMs = 300_000)
+            conn = openConnection("$clean/v1/outpaint", token, "POST", connectMs = 15_000, readMs = 1_200_000)
             onConnection(conn)
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")

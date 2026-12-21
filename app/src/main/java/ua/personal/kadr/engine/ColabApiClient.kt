@@ -34,6 +34,8 @@ class ColabSessionStore(context: Context) {
     private val prefs = context.getSharedPreferences("kadr_colab_session", Context.MODE_PRIVATE)
 
     fun load(): ColabSessionState? {
+        // Старі версії зберігали також сесії інших ноутбуків.
+        if (!prefs.getBoolean("created_by_kadr", false)) return null
         val endpoint = prefs.getString("endpoint", null)?.takeIf { it.isNotBlank() } ?: return null
         val proxyUrl = prefs.getString("proxy_url", null)?.takeIf { it.isNotBlank() } ?: return null
         val proxyToken = prefs.getString("proxy_token", null)?.takeIf { it.isNotBlank() } ?: return null
@@ -50,6 +52,7 @@ class ColabSessionStore(context: Context) {
 
     fun save(state: ColabSessionState) {
         prefs.edit()
+            .putBoolean("created_by_kadr", true)
             .putString("endpoint", state.endpoint)
             .putString("proxy_url", state.proxyUrl)
             .putString("proxy_token", state.proxyToken)
@@ -162,7 +165,15 @@ class ColabApiClient(private val http: OkHttpClient) {
         throw lastError ?: IllegalStateException("Не вдалося отримати T4 GPU від Colab")
     }
 
-    fun unassign(accessToken: String, endpoint: String) {
+    fun stopOwned(accessToken: String, store: ColabSessionStore): Boolean {
+        val owned = store.load() ?: return false
+        if (GenerationBus.state.value.isRunning) return false
+        unassign(accessToken, owned.endpoint)
+        if (store.load()?.sessionId == owned.sessionId) store.clear()
+        return true
+    }
+
+    private fun unassign(accessToken: String, endpoint: String) {
         val url = "$COLAB_DOMAIN/tun/m/unassign/${URLEncoder.encode(endpoint, StandardCharsets.UTF_8.name())}?authuser=0"
         val getReq = Request.Builder()
             .url(url)
@@ -224,27 +235,11 @@ class ColabApiClient(private val http: OkHttpClient) {
             }
         }
 
-        val reusableGpu = assignments.firstOrNull { it.accelerator.equals("T4", ignoreCase = true) }
-            ?: assignments.firstOrNull {
-                it.accelerator.isNotBlank() && !it.accelerator.equals("NONE", ignoreCase = true)
-            }
-        if (reusableGpu != null) {
-            val state = ColabSessionState(
-                endpoint = reusableGpu.endpoint,
-                proxyUrl = reusableGpu.proxyUrl,
-                proxyToken = reusableGpu.proxyToken,
-                tokenExpiresAtMs = reusableGpu.tokenExpiresAtMs,
-                accelerator = reusableGpu.accelerator,
-                kernelId = "",
-                sessionId = UUID.randomUUID().toString()
-            )
-            store.save(state)
-            onStatus("Підхоплено активну ${state.accelerator}")
-            return state
-        }
-
         onStatus("Запуск нової T4 GPU у Colab…")
         val created = assignT4Gpu(accessToken)
+        check(assignments.none { it.endpoint == created.endpoint }) {
+            "Colab повернув наявну сесію іншого ноутбука. Потрібна окрема GPU для «Кадра»."
+        }
         val state = ColabSessionState(
             endpoint = created.endpoint,
             proxyUrl = created.proxyUrl,

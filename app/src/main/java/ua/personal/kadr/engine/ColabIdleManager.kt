@@ -82,18 +82,14 @@ class ColabIdleStopReceiver : BroadcastReceiver() {
                     .readTimeout(30, TimeUnit.SECONDS)
                     .build()
 
-                val stoppedCount = runCatching {
+                val scheduled = store.getSleepAtMs()
+                if (scheduled <= 0 || scheduled > System.currentTimeMillis() || store.load() == null) return@launch
+                val stopped = runCatching {
                     val token = auth.getValidAccessToken(http)
-                    val api = ColabApiClient(http)
-                    val endpoints = linkedSetOf<String>()
-                    store.load()?.endpoint?.let { endpoints.add(it) }
-                    api.listAssignments(token).forEach { endpoints.add(it.endpoint) }
-                    endpoints.forEach { ep -> api.unassign(token, ep) }
-                    store.clear()
-                    endpoints.size
-                }.getOrDefault(0)
+                    store.getSleepAtMs() == scheduled && ColabApiClient(http).stopOwned(token, store)
+                }.getOrDefault(false)
 
-                if (stoppedCount > 0) {
+                if (stopped) {
                     postStoppedNotification(appCtx)
                 }
             } finally {

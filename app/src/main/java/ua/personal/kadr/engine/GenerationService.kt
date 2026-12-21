@@ -208,11 +208,11 @@ class GenerationService : Service() {
             return
         }
 
-        val modelLabel = if (s.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"
-        val steps = if (s.stepsOverride > 0) s.stepsOverride else if (s.remoteModel == "flux_fill") 20 else 28
+        val modelLabel = "FLUX.1-Fill"
+        val steps = if (s.stepsOverride > 0) s.stepsOverride else 28
         val hasCustomPrompt = s.userPrompt.trim().isNotEmpty()
         val prompt = s.userPrompt.trim().ifEmpty {
-            "single uncropped photograph, simple natural background extension continuing the surrounding wall, ceiling or environment with matching soft lighting and colors, open empty space"
+            "Seamlessly extend the existing photograph. Continue nearby textures and lines with matching focus, fine detail, grain, lighting and perspective."
         }
 
         GenerationBus.update {
@@ -270,14 +270,10 @@ class GenerationService : Service() {
                 maskGray = prepared.maskGray,
                 width = prepared.width,
                 height = prepared.height,
-                model = s.remoteModel,
                 prompt = prompt,
-                negativePrompt = s.negativePrompt,
                 steps = steps,
                 seed = s.seed,
                 hfToken = s.colabHfToken,
-                cfgScale = s.colabCfgScale,
-                controlScale = s.colabControlScale,
                 hasCustomPrompt = hasCustomPrompt,
                 onProgress = { stage, detail, completed, total, stepSec ->
                     if (!GenerationBus.state.value.cancelling) {
@@ -384,11 +380,11 @@ class GenerationService : Service() {
             return
         }
 
-        val modelLabel = if (s.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"
-        val steps = if (s.stepsOverride > 0) s.stepsOverride else if (s.remoteModel == "flux_fill") 20 else 28
+        val modelLabel = "FLUX.1-Fill"
+        val steps = if (s.stepsOverride > 0) s.stepsOverride else 28
         val hasCustomPrompt = s.userPrompt.trim().isNotEmpty()
         val prompt = s.userPrompt.trim().ifEmpty {
-            "single uncropped photograph, simple natural background extension continuing the surrounding wall, ceiling or environment with matching soft lighting and colors, open empty space"
+            "Seamlessly extend the existing photograph. Continue nearby textures and lines with matching focus, fine detail, grain, lighting and perspective."
         }
 
         GenerationBus.update {
@@ -435,16 +431,14 @@ class GenerationService : Service() {
             RemoteOutpaintClient.runOutpaint(
                 baseUrl = s.remoteUrl,
                 token = s.remoteToken,
-                model = s.remoteModel,
                 inputBitmap = prepared.previewBitmap,
                 maskGray = prepared.maskGray,
                 width = prepared.width,
                 height = prepared.height,
                 prompt = prompt,
-                negativePrompt = s.negativePrompt,
                 steps = steps,
                 seed = s.seed,
-                useGreenBorder = false,
+                hasCustomPrompt = hasCustomPrompt,
                 onConnection = { activeRemoteConn = it }
             )
         } catch (t: Throwable) {

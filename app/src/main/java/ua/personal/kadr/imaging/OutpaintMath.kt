@@ -155,7 +155,8 @@ object OutpaintMath {
         bounds: ExpandBounds,
         maxWorkSide: Int,
         alignMultiple: Int,
-        smartCrop: Boolean = false
+        smartCrop: Boolean = false,
+        focusSingleEdge: Boolean = false
     ): GenerationPlan {
         val clamped = bounds.clampContaining(origW, origH, maxScale = 4.0f)
         val canvasW = max(1f, clamped.width)
@@ -178,7 +179,9 @@ object OutpaintMath {
         var cropW = fullOutW
         var cropH = fullOutH
 
-        if (smartCrop) {
+        // Обрізання кута відкидає частину обох смуг розширення.
+        val singleEdge = listOf(fullInnerX, fullInnerY, fullRightPad, fullBotPad).count { it > 0 } == 1
+        if (smartCrop && (!focusSingleEdge || singleEdge)) {
             if (fullInnerX > 0 && fullRightPad == 0) {
                 val ctxW = max((fullInnerX * 2.2f).roundToInt(), (origW * 0.45f).roundToInt())
                 cropX = 0
@@ -223,7 +226,9 @@ object OutpaintMath {
         val padBotInCrop = max(0, (cropY + cropH) - (fullInnerY + origH))
 
         var cropScale = rawScale
-        if (isCropped && min(cropW * cropScale, cropH * cropScale) < 384f) {
+        if (focusSingleEdge && isCropped) {
+            cropScale = min(1f, maxWorkSide.toFloat() / max(cropW, cropH))
+        } else if (isCropped && min(cropW * cropScale, cropH * cropScale) < 384f) {
             val maxAllowedScale = min(1f, maxWorkSide.toFloat() / max(1, max(cropW, cropH)).toFloat())
             cropScale = min(maxAllowedScale, cropScale * (384f / max(1f, min(cropW * cropScale, cropH * cropScale))))
         }

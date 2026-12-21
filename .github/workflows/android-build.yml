@@ -15,6 +15,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Перевірити воркер FLUX і ноутбук
+        run: python3 colab/test_worker.py
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
@@ -65,6 +68,7 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleDebug --no-daemon
+          unzip -p app/build/outputs/apk/debug/app-debug.apk kadr_flux.py | cmp - app/src/main/resources/kadr_flux.py
           keytool -printcert -jarfile app/build/outputs/apk/debug/app-debug.apk | grep -E "SHA256:" || true
 
       - name: Upload debug APK

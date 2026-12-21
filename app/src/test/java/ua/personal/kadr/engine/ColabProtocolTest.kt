@@ -65,7 +65,7 @@ class ColabProtocolTest {
 
     @Test
     fun buildOutpaintScriptSafelyBase64EncodesSpecialChars() {
-        val cfg = """{"prompt":"line1\nline2 'quotes' \"double\"","model":"sdxl_inpaint"}"""
+        val cfg = """{"prompt":"line1\nline2 'quotes' \"double\"","model":"flux_fill"}"""
         val script = ColabKernelExecutor.buildOutpaintScript(cfg)
         val expectedB64 = Base64.getEncoder().encodeToString(cfg.toByteArray(StandardCharsets.UTF_8))
         assertTrue(script.contains(expectedB64))

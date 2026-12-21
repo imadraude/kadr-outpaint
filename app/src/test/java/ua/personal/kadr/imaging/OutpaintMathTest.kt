@@ -94,4 +94,17 @@ class OutpaintMathTest {
         assertEquals(1000, p.origCropW)
         assertEquals(1000, p.origCropH)
     }
+
+    @Test
+    fun cloudUsesFullBudgetForOneEdgeAndKeepsCorners() {
+        val top = OutpaintMath.buildGenerationPlan(1200, 2400,
+            ExpandBounds(0f, -200f, 1200f, 2400f), 1024, 16, true, true)
+        assertTrue(top.isCropped)
+        assertEquals(1024, top.workHeight)
+        assertTrue(top.innerY >= 150)
+        assertEquals(1200, top.cropW)
+        val corner = OutpaintMath.buildGenerationPlan(1200, 2400,
+            ExpandBounds(-200f, -200f, 1200f, 2400f), 1024, 16, true, true)
+        assertTrue(!corner.isCropped)
+    }
 }

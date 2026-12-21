@@ -341,7 +341,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshModelPill() {
         if (settings.backend == "colab") {
             val signedIn = ColabAuthManager(this).isSignedIn()
-            val modelName = if (settings.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL"
+            val modelName = "FLUX.1-Fill"
             binding.tvModelPill.text = if (signedIn) "Colab T4 · $modelName" else "Colab · увійти"
             val dotColor = if (signedIn) R.color.status_ok else R.color.status_warn
             binding.viewModelDot.backgroundTintList = ContextCompat.getColorStateList(this, dotColor)
@@ -350,7 +350,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (settings.backend == "remote") {
             val ready = settings.remoteUrl.isNotBlank()
-            val modelName = if (settings.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL"
+            val modelName = "FLUX.1-Fill"
             binding.tvModelPill.text = if (ready) "Colab/LAN · $modelName" else "Colab/LAN · вкажи URL"
             val dotColor = if (ready) R.color.status_ok else R.color.status_warn
             binding.viewModelDot.backgroundTintList = ContextCompat.getColorStateList(this, dotColor)
@@ -377,16 +377,17 @@ class MainActivity : AppCompatActivity() {
         val bmp = currentBitmap ?: return null
         val preset = ModelCatalog.presetById(settings.activePresetId)
         val isCloud = settings.backend == "remote" || settings.backend == "colab"
-        val align = if (isCloud) 64 else preset.pipeline.alignMultiple
+        val align = if (isCloud) 16 else preset.pipeline.alignMultiple
         val workSide = if (isCloud) settings.colabWorkSide.coerceIn(1024, 1536) else settings.maxWorkSide
-        val smartCrop = if (isCloud) false else settings.smartCrop
+        val smartCrop = isCloud || settings.smartCrop
         return OutpaintMath.buildGenerationPlan(
             origW = bmp.width,
             origH = bmp.height,
             bounds = binding.outpaintCanvas.bounds,
             maxWorkSide = workSide,
             alignMultiple = align,
-            smartCrop = smartCrop
+            smartCrop = smartCrop,
+            focusSingleEdge = isCloud
         )
     }
 
@@ -417,8 +418,8 @@ class MainActivity : AppCompatActivity() {
             }
             binding.btnPrimaryAction.isEnabled = !running
             binding.tvBottomHint.text = when {
-                isColab -> "Colab T4 · ${if (settings.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"}"
-                isRemote -> "Colab / LAN · ${if (settings.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"}"
+                isColab -> "Colab T4 · FLUX.1-Fill"
+                isRemote -> "Colab / LAN · FLUX.1-Fill"
                 else -> "Вільно RAM: ${ram.availableMb} МБ · ${preset.shortTitle} (${preset.pipeline.defaultSteps} кр.)"
             }
             return
@@ -704,11 +705,11 @@ class MainActivity : AppCompatActivity() {
         )
         fun updateRemoteSubGroups() {
             val isColabMode = sb.toggleRemoteMode.checkedButtonId == sb.btnRemoteModeColab.id
-            val isFlux = sb.toggleRemoteModel.checkedButtonId == sb.btnRemoteFluxFill.id
             sb.colabAutoGroup.visibility = if (isColabMode) View.VISIBLE else View.GONE
             sb.lanManualGroup.visibility = if (isColabMode) View.GONE else View.VISIBLE
+            sb.tvAutoSleep.visibility = sb.colabAutoGroup.visibility
+            sb.toggleColabSleep.visibility = sb.colabAutoGroup.visibility
             sb.etColabHfToken.visibility = if (isColabMode) View.VISIBLE else View.GONE
-            sb.sdxlColabTuningGroup.visibility = if (!isFlux) View.VISIBLE else View.GONE
         }
         fun refreshColabAccountUi() {
             val signed = colabAuth.isSignedIn()
@@ -720,7 +721,7 @@ class MainActivity : AppCompatActivity() {
             sb.btnColabSignIn.text = if (signed) "Вийти" else "Увійти в Google"
             sb.btnColabCheck.isEnabled = signed
             sb.btnColabRestartKernel.isEnabled = signed && colabSessionStore.load()?.kernelId?.isNotBlank() == true
-            sb.btnColabStopGpu.isEnabled = signed
+            sb.btnColabStopGpu.isEnabled = signed && colabSessionStore.load() != null && !GenerationBus.state.value.isRunning
         }
         val savedColabSession = colabSessionStore.load()
         val sleepLeftMin = ColabIdleManager.remainingSleepMinutes(this)
@@ -729,13 +730,9 @@ class MainActivity : AppCompatActivity() {
                 "${savedColabSession.accelerator} активна · авто-сон через ~$sleepLeftMin хв"
             savedColabSession != null ->
                 "${savedColabSession.accelerator} активна (авто-сон вимкнено)"
-            else -> "Безкоштовна T4 GPU (підніметься при старті)"
+            else -> "FLUX.1-Fill · запит T4 під час запуску"
         }
-        sb.toggleRemoteModel.check(
-            if (settings.remoteModel == "flux_fill") sb.btnRemoteFluxFill.id else sb.btnRemoteSdxl.id
-        )
         sb.toggleRemoteMode.addOnButtonCheckedListener { _, _, isChecked -> if (isChecked) updateRemoteSubGroups() }
-        sb.toggleRemoteModel.addOnButtonCheckedListener { _, _, isChecked -> if (isChecked) updateRemoteSubGroups() }
         updateRemoteSubGroups()
         refreshColabAccountUi()
 
@@ -745,7 +742,7 @@ class MainActivity : AppCompatActivity() {
                 ColabIdleManager.cancelAutoSleep(this)
                 colabAuth.signOut()
                 colabSessionStore.clear()
-                sb.tvColabStatus.text = "Безкоштовна T4 GPU (підніметься при старті)"
+                sb.tvColabStatus.text = "FLUX.1-Fill · запит T4 під час запуску"
                 refreshColabAccountUi()
                 refreshModelPill()
             } else {
@@ -805,13 +802,7 @@ class MainActivity : AppCompatActivity() {
                     runCatching {
                         val tok = colabAuth.getValidAccessToken(colabHttp)
                         val api = ColabApiClient(colabHttp)
-                        val active = api.listAssignments(tok)
-                        val endpoints = linkedSetOf<String>()
-                        colabSessionStore.load()?.endpoint?.let { endpoints.add(it) }
-                        active.forEach { endpoints.add(it.endpoint) }
-                        endpoints.forEach { ep -> api.unassign(tok, ep) }
-                        colabSessionStore.clear()
-                        if (endpoints.isEmpty()) "Активних GPU немає" else "GPU зупинено ✓"
+                        if (api.stopOwned(tok, colabSessionStore)) "GPU «Кадра» зупинено" else "Немає сесії «Кадра»"
                     }.getOrElse { "Помилка: ${it.message}" }
                 }
                 sb.btnColabStopGpu.isEnabled = colabAuth.isSignedIn()
@@ -866,18 +857,6 @@ class MainActivity : AppCompatActivity() {
             else -> sb.btnSleep10.id
         }
         sb.toggleColabSleep.check(sleepId)
-
-        sb.sliderColabCfg.value = settings.colabCfgScale.coerceIn(2.0f, 9.0f)
-        sb.tvColabCfgVal.text = String.format(Locale.US, "%.1f", sb.sliderColabCfg.value)
-        sb.sliderColabCfg.addOnChangeListener { _, v, _ ->
-            sb.tvColabCfgVal.text = String.format(Locale.US, "%.1f", v)
-        }
-
-        sb.sliderColabControl.value = settings.colabControlScale.coerceIn(0.40f, 1.00f)
-        sb.tvColabControlVal.text = String.format(Locale.US, "%.2f", sb.sliderColabControl.value)
-        sb.sliderColabControl.addOnChangeListener { _, v, _ ->
-            sb.tvColabControlVal.text = String.format(Locale.US, "%.2f", v)
-        }
 
         sb.sliderSteps.value = settings.stepsOverride.toFloat().coerceIn(0f, 50f)
         sb.tvStepsVal.text = if (settings.stepsOverride == 0) "Авто" else settings.stepsOverride.toString()
@@ -949,11 +928,8 @@ class MainActivity : AppCompatActivity() {
                 previewEnabled = sb.swPreview.isChecked,
                 remoteUrl = sb.etRemoteUrl.text?.toString()?.trim().orEmpty(),
                 remoteToken = sb.etRemoteToken.text?.toString()?.trim().orEmpty(),
-                remoteModel = if (sb.toggleRemoteModel.checkedButtonId == sb.btnRemoteFluxFill.id) "flux_fill" else "sdxl_inpaint",
                 colabHfToken = sb.etColabHfToken.text?.toString()?.trim().orEmpty(),
                 colabWorkSide = colabSide,
-                colabCfgScale = sb.sliderColabCfg.value,
-                colabControlScale = sb.sliderColabControl.value,
                 colabIdleSleepMin = sleepMin,
                 seed = sb.etSeed.text?.toString()?.toLongOrNull() ?: -1L
             )
