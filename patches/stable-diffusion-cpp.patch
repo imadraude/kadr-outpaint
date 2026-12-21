@@ -1,0 +1,318 @@
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+index a610c2a..d8e7f34 100644
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -13,6 +13,7 @@
+ #include "core/segment_weight_pipeline.h"
+ #include "core/tensor_ggml.hpp"
+ #include "core/util.h"
++#include "ggml-cpu.h"
+ #include "weights/residency.h"
+ 
+ std::shared_ptr<sd::ExecutionEngine> DeviceResidencyManager::execution_engine() {
+@@ -467,9 +468,11 @@ namespace sd {
+     bool GraphExecution::execute_segment(ggml_cgraph* graph, int n_threads, SegmentWeightPipeline& weights, bool defer_sync) {
+         if (sd_backend_is_cpu(session_.backend_)) {
+             sd_backend_cpu_set_n_threads(session_.backend_, n_threads);
++            ggml_backend_cpu_set_abort_callback(session_.backend_, [](void*) -> bool { return sd_is_abort_requested(); }, nullptr);
+         }
+         if (session_.workspace_.cpu_backend() != nullptr) {
+             sd_backend_cpu_set_n_threads(session_.workspace_.cpu_backend(), n_threads);
++            ggml_backend_cpu_set_abort_callback(session_.workspace_.cpu_backend(), [](void*) -> bool { return sd_is_abort_requested(); }, nullptr);
+         }
+         auto scheduler = session_.workspace_.scheduler();
+         GGML_ASSERT(scheduler != nullptr);
+@@ -716,6 +719,11 @@ namespace sd {
+         } active{*this, weights, segment_progress};
+ 
+         for (size_t index = 0; index < plan.segments.size(); ++index) {
++            if (sd_is_abort_requested()) {
++                active.finish();
++                last_compute_status_ = GGML_STATUS_ABORTED;
++                return false;
++            }
+             const auto& segment = plan.segments[index];
+             const bool last     = index + 1 == plan.segments.size();
+             auto fail_segment   = [&](const char* phase) {
+diff --git a/src/core/util.cpp b/src/core/util.cpp
+index 13cfb51..5cf6115 100644
+--- a/src/core/util.cpp
++++ b/src/core/util.cpp
+@@ -1,5 +1,6 @@
+ #include "core/util.h"
+ #include <algorithm>
++#include <atomic>
+ #include <cctype>
+ #include <cmath>
+ #include <codecvt>
+@@ -688,6 +689,16 @@ void* sd_get_backend_eval_callback_data() {
+     return sd_backend_eval_cb_data;
+ }
+ 
++static std::atomic<bool> g_sd_abort_requested{false};
++
++extern "C" void sd_set_abort_flag(bool abort) {
++    g_sd_abort_requested.store(abort, std::memory_order_relaxed);
++}
++
++extern "C" bool sd_is_abort_requested(void) {
++    return g_sd_abort_requested.load(std::memory_order_relaxed);
++}
++
+ sd::Image tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index) {
+     const auto& shape = tensor.shape();
+     GGML_ASSERT(shape.size() == 4 || shape.size() == 5);
+diff --git a/src/core/util.h b/src/core/util.h
+index 816e4c9..f6ccf86 100644
+--- a/src/core/util.h
++++ b/src/core/util.h
+@@ -105,4 +105,7 @@ void* sd_get_backend_eval_callback_data();
+ // test if the backend is a specific one, e.g. "CUDA", "ROCm", "Vulkan" etc.
+ bool sd_backend_is(ggml_backend_t backend, const std::string& name);
+ 
++extern "C" void sd_set_abort_flag(bool abort);
++extern "C" bool sd_is_abort_requested(void);
++
+ #endif  // __SD_CORE_UTIL_H__
+diff --git a/src/model/common/ggml_block.hpp b/src/model/common/ggml_block.hpp
+index edf86eb..1a0d098 100644
+--- a/src/model/common/ggml_block.hpp
++++ b/src/model/common/ggml_block.hpp
+@@ -156,6 +156,13 @@ public:
+         return it != params.end() && it->second != nullptr && ggml_is_quantized(it->second->type);
+     }
+ 
++    enum ggml_op param_usage_op(const std::string& name) const override {
++        if (name == "weight" && !w4_convrot_kind && !has_weight_scale) {
++            return GGML_OP_MUL_MAT;
++        }
++        return GGML_OP_NONE;
++    }
++
+     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+         return forward_rows(ctx, x, 0, out_features);
+     }
+@@ -163,8 +170,13 @@ public:
+     ggml_tensor* forward_rows(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t begin, int64_t end) {
+         GGML_ASSERT(begin >= 0 && begin < end && end <= out_features);
+         const bool sliced = begin != 0 || end != out_features;
+-        if (sliced && (ctx->weight_adapter || w4_convrot_kind)) {
+-            // Adapter updates and W4 metadata still describe the complete output axis.
++        const bool cpu_repacked =
++            params["weight"] != nullptr &&
++            params["weight"]->buffer != nullptr &&
++            !ggml_backend_buffer_is_host(params["weight"]->buffer) &&
++            sd_backend_is_cpu(ctx->backend);
++        if (sliced && (ctx->weight_adapter || w4_convrot_kind || cpu_repacked)) {
++            // Adapter updates, W4 metadata, and repacked CPU weight buffers describe the complete output axis.
+             return ggml_ext_slice(ctx, forward(ctx, x), 0, begin, end, false);
+         }
+         auto select_rows = [&](ggml_tensor* tensor, int axis) {
+diff --git a/src/weights/residency.cpp b/src/weights/residency.cpp
+index 4d93edc..b5c07e5 100644
+--- a/src/weights/residency.cpp
++++ b/src/weights/residency.cpp
+@@ -2,9 +2,11 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstdlib>
+ #include <iterator>
+ #include <mutex>
+ #include <set>
++#include <string>
+ #include <string_view>
+ #include <tuple>
+ #include <unordered_map>
+@@ -61,7 +63,7 @@ namespace sd::weights {
+         probe.extra       = nullptr;
+ 
+         ggml_init_params params;
+-        params.mem_size   = ggml_tensor_overhead() * 2;
++        params.mem_size   = ggml_tensor_overhead() * 4;
+         params.mem_buffer = nullptr;
+         params.no_alloc   = true;
+         ggml_context* ctx = ggml_init(params);
+@@ -73,6 +75,9 @@ namespace sd::weights {
+         if (op == GGML_OP_GET_ROWS) {
+             ggml_tensor* indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+             op_tensor            = ggml_get_rows(ctx, &probe, indices);
++        } else if (op == GGML_OP_MUL_MAT) {
++            ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, probe.ne[0], 4);
++            op_tensor      = ggml_mul_mat(ctx, &probe, x);
+         } else if (op == GGML_OP_CUSTOM) {
+             op_tensor         = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+             op_tensor->op     = op;
+@@ -84,6 +89,9 @@ namespace sd::weights {
+         }
+ 
+         probe.buffer = ggml_backend_buft_alloc_buffer(buft, 0);
++        if (probe.buffer == nullptr) {
++            probe.buffer = ggml_backend_buft_alloc_buffer(buft, 64);
++        }
+         if (probe.buffer == nullptr) {
+             ggml_free(ctx);
+             return false;
+@@ -94,6 +102,72 @@ namespace sd::weights {
+         return supported;
+     }
+ 
++    static bool is_cpu_extra_buft(ggml_backend_buffer_type_t buft) {
++        if (buft == nullptr || ggml_backend_buft_is_host(buft)) {
++            return false;
++        }
++        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++        return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
++    }
++
++    static bool is_cpu_ram_buft(ggml_backend_buffer_type_t buft) {
++        return buft != nullptr && (ggml_backend_buft_is_host(buft) || is_cpu_extra_buft(buft));
++    }
++
++    static ggml_backend_buffer_type_t select_cpu_extra_buft(const TensorState& state, ggml_backend_t params_backend) {
++        if (params_backend == nullptr || state.compute_backend == nullptr ||
++            !sd_backend_is_cpu(state.compute_backend) || !sd_backend_is_cpu(params_backend)) {
++            return nullptr;
++        }
++        const bool is_linear_candidate =
++            state.usage_op == GGML_OP_MUL_MAT ||
++            (state.usage_op == GGML_OP_NONE && state.component == ModelComponent::Diffusion);
++        if (!is_linear_candidate || state.tensor == nullptr ||
++            ggml_n_dims(state.tensor) != 2 || state.tensor->view_src != nullptr ||
++            state.sources.size() != 1) {
++            return nullptr;
++        }
++        const auto t = state.tensor->type;
++        if (t != GGML_TYPE_Q4_0 && t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q8_0 && t != GGML_TYPE_Q6_K) {
++            return nullptr;
++        }
++        const char* disable_env = std::getenv("KADR_DISABLE_CPU_EXTRA_BUFT");
++        if (disable_env && disable_env[0] == '1') {
++            return nullptr;
++        }
++        ggml_backend_dev_t dev = ggml_backend_get_device(params_backend);
++        if (dev == nullptr) {
++            return nullptr;
++        }
++        auto get_extra = reinterpret_cast<ggml_backend_dev_get_extra_bufts_t>(
++            ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_extra_bufts"));
++        if (!get_extra) {
++            return nullptr;
++        }
++        ggml_backend_buffer_type_t* extra_bufts = get_extra(dev);
++        if (!extra_bufts) {
++            return nullptr;
++        }
++        static std::mutex log_mu;
++        static std::set<std::string> logged_keys;
++        for (size_t i = 0; extra_bufts[i] != nullptr; ++i) {
++            ggml_backend_buffer_type_t buft = extra_bufts[i];
++            if (device_supports_param_op(dev, state.tensor, GGML_OP_MUL_MAT, buft)) {
++                const char* bname = ggml_backend_buft_name(buft);
++                if (bname) {
++                    std::string key = std::string(bname) + "|" + model_component_name(state.component) + "|" + ggml_type_name(t);
++                    std::lock_guard<std::mutex> lock(log_mu);
++                    if (logged_keys.insert(key).second) {
++                        LOG_INFO("weight residency enabled CPU extra buffer type: %s (component=%s, type=%s)",
++                                 bname, model_component_name(state.component), ggml_type_name(t));
++                    }
++                }
++                return buft;
++            }
++        }
++        return nullptr;
++    }
++
+     Residency::Residency(MergeFactory merges)
+         : merges_(std::move(merges)) {}
+ 
+@@ -1011,6 +1085,9 @@ namespace sd::weights {
+         if (max_ram_bytes_ != 0 && state.resource->writable_mmap_) {
+             return false;
+         }
++        if (!needs_lora_staging(state) && select_cpu_extra_buft(state, state.params_backend()) != nullptr) {
++            return false;
++        }
+         return sd_backend_is_cpu(state.compute_backend) ||
+                sd_backend_is_cpu(state.params_backend()) ||
+                backend_supports_host_buffer(state.compute_backend);
+@@ -1034,7 +1111,7 @@ namespace sd::weights {
+             if (params_buft == nullptr) {
+                 return AllocStatus::Failed;
+             }
+-            if (ggml_backend_buft_is_host(params_buft)) {
++            if (is_cpu_ram_buft(params_buft)) {
+                 const size_t bytes = GGML_PAD(ggml_backend_buft_get_alloc_size(params_buft, state->tensor),
+                                               ggml_backend_buft_get_alignment(params_buft));
+                 host_bytes += std::min(bytes, SIZE_MAX - host_bytes);
+@@ -1102,7 +1179,7 @@ namespace sd::weights {
+             if (params_buft == ggml_backend_cpu_buffer_type() && !states.empty() &&
+                 sd_backend_uses_host_registration(states.front()->compute_backend))
+                 max_size = HOST_WEIGHT_BLOCK_BYTES;
+-            if (!ggml_backend_buft_is_host(params_buft) &&
++            if (!is_cpu_ram_buft(params_buft) &&
+                 (max_size == 0 || max_size > MAX_WEIGHT_BLOCK_BYTES)) {
+                 max_size = MAX_WEIGHT_BLOCK_BYTES;
+             }
+@@ -1113,7 +1190,7 @@ namespace sd::weights {
+                 }
+ 
+                 std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> cached_buffer(nullptr, ggml_backend_buffer_free);
+-                if (!ggml_backend_buft_is_host(params_buft)) {
++                if (!is_cpu_ram_buft(params_buft)) {
+                     const auto* state      = chunk.front();
+                     auto backend           = state->params_backend();
+                     const auto& placements = state->resource->split_buffer_limits_;
+@@ -1267,6 +1344,9 @@ namespace sd::weights {
+         } else if (params_backend == state.compute_backend) {
+             params_buft = split_buffer_type_for(state);
+         }
++        if (params_buft == nullptr && !needs_lora_staging(state)) {
++            params_buft = select_cpu_extra_buft(state, params_backend);
++        }
+         if (params_buft == nullptr) {
+             params_buft = ggml_backend_get_default_buffer_type(params_backend);
+         }
+diff --git a/src/weights/residency_capacity.cpp b/src/weights/residency_capacity.cpp
+index 35ad899..a778bd6 100644
+--- a/src/weights/residency_capacity.cpp
++++ b/src/weights/residency_capacity.cpp
+@@ -183,8 +183,14 @@ namespace sd::weights {
+         size_t bytes    = cached_lora_bytes();
+         auto add        = [&](size_t size) { bytes += std::min(size, SIZE_MAX - bytes); };
+         auto add_buffer = [&](ggml_backend_buffer_t buffer) {
+-            if (buffer && ggml_backend_buffer_is_host(buffer))
++            if (!buffer)
++                return;
++            const auto buft = ggml_backend_buffer_get_type(buffer);
++            const auto dev  = buft ? ggml_backend_buft_get_device(buft) : nullptr;
++            if (ggml_backend_buffer_is_host(buffer) ||
++                (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU)) {
+                 add(ggml_backend_buffer_get_size(buffer));
++            }
+         };
+         for (const auto& block : store_.storage_blocks()) {
+             add_buffer(block->buffer);
+diff --git a/src/weights/residency_reclaim.cpp b/src/weights/residency_reclaim.cpp
+index 07c4563..aa68b3b 100644
+--- a/src/weights/residency_reclaim.cpp
++++ b/src/weights/residency_reclaim.cpp
+@@ -27,8 +27,17 @@ namespace sd::weights {
+         protect_prefetched_states(prefetched);
+         const bool host   = tier == Tier::Host;
+         const auto device = backend ? ggml_backend_get_device(backend) : nullptr;
++        auto is_cpu_ram_buffer = [](ggml_backend_buffer_t buffer) {
++            if (buffer == nullptr)
++                return false;
++            if (ggml_backend_buffer_is_host(buffer))
++                return true;
++            const auto type = ggml_backend_buffer_get_type(buffer);
++            const auto dev  = type ? ggml_backend_buft_get_device(type) : nullptr;
++            return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
++        };
+         auto in_tier      = [&](ggml_backend_buffer_t buffer) {
+-            if (buffer == nullptr || ggml_backend_buffer_is_host(buffer) != host)
++            if (buffer == nullptr || is_cpu_ram_buffer(buffer) != host)
+                 return false;
+             if (host)
+                 return true;

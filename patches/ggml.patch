@@ -1,0 +1,34 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 9b9d16e..18c1eb6 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2,6 +2,18 @@
+ #include "ggml-ext-impl.h"
+ #include "ggml-vulkan-common.h"
+ 
++#include <atomic>
++
++static std::atomic<bool> g_vk_abort_requested{false};
++
++extern "C" void ggml_vk_set_abort_flag(bool abort) {
++    g_vk_abort_requested.store(abort, std::memory_order_relaxed);
++}
++
++extern "C" bool ggml_vk_get_abort_flag(void) {
++    return g_vk_abort_requested.load(std::memory_order_relaxed);
++}
++
+ #if defined(VK_KHR_cooperative_matrix)
+ static ggml_type ggml_vk_ext_component_type(int type) {
+     switch (type) {
+@@ -15437,6 +15449,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         if (first_node_in_batch) {
++            if (g_vk_abort_requested.load(std::memory_order_relaxed)) {
++                ggml_vk_synchronize(ctx);
++                return GGML_STATUS_ABORTED;
++            }
+             submit_node_idx = i;
+         }
+ 

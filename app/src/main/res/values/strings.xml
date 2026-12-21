@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Кадр</string>
+    <string name="pick_photo">Обрати фото</string>
+    <string name="pick_photo_hint">Натисни, щоб відкрити знімок або поділися ним із галереї</string>
+    <string name="outpaint">Аутпейнт</string>
+    <string name="cancel">Скасувати</string>
+    <string name="save">Зберегти</string>
+    <string name="share">Поділитися</string>
+    <string name="expand_again">Ще раз</string>
+    <string name="models">Моделі</string>
+    <string name="settings">Параметри</string>
+    <string name="diagnostics">Залізо</string>
+    <string name="prompt_hint">Що домалювати (необов’язково, краще англійською)…</string>
+    <string name="ratio_free">Вільний</string>
+    <string name="ratio_screen">Екран</string>
+    <string name="notification_channel_gen">Локальний аутпейнтинг</string>
+    <string name="notification_channel_dl">Завантаження моделей</string>
+</resources>

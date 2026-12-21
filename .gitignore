@@ -1,0 +1,20 @@
+# Build outputs
+build-native/
+build-native-ndk/
+app/build/
+build/
+.gradle/
+.kotlin/
+*.apk
+*.aab
+
+# Local environment & large upstream / generated binaries
+local.properties
+third_party/
+app/src/main/jniLibs/
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+*.log

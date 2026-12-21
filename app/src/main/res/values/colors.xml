@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_amoled">#08090B</color>
+    <color name="bg_canvas">#0C0E11</color>
+    <color name="surface_dock">#13151A</color>
+    <color name="surface_card">#171A20</color>
+    <color name="surface_elevated">#1F232B</color>
+    <color name="stroke_subtle">#2A2F3A</color>
+    <color name="stroke_active">#5C6475</color>
+    <color name="text_primary">#F4F5F7</color>
+    <color name="text_secondary">#9AA2B1</color>
+    <color name="text_muted">#687080</color>
+    <color name="accent_nothing">#D71921</color>
+    <color name="accent_nothing_pressed">#B2141B</color>
+    <color name="accent_nothing_dim">#2BD71921</color>
+    <color name="status_ok">#34D399</color>
+    <color name="status_warn">#FBBF24</color>
+    <color name="status_err">#F87171</color>
+    <color name="mask_green_preview">#4400FF00</color>
+    <color name="ic_launcher_background">#08090B</color>
+</resources>
