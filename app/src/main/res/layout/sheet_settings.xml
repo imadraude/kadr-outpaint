@@ -670,6 +670,16 @@
             android:textSize="13sp" />
 
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnResultNotifications"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="@string/notification_results_settings"
+            android:textAllCaps="false"
+            android:textSize="13sp" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btnSaveSettings"
             android:layout_width="match_parent"
             android:layout_height="48dp"

@@ -1,9 +1,6 @@
 package ua.personal.kadr.engine
 
-import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -13,20 +10,17 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.Process
 import android.util.Log
-import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
-import ua.personal.kadr.R
 import ua.personal.kadr.imaging.OutpaintImageProcessor
 import ua.personal.kadr.models.ComponentRole
 import ua.personal.kadr.models.ModelCatalog
 import ua.personal.kadr.models.ModelPipeline
 import ua.personal.kadr.models.ModelStorage
-import ua.personal.kadr.ui.MainActivity
 import java.net.HttpURLConnection
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -53,11 +47,15 @@ class GenerationService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        ensureChannel()
+        GenerationNotifications.register(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL) {
+            if (!GenerationBus.state.value.isRunning) {
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
             GenerationBus.update {
                 if (it.isRunning) {
                     it.copy(
@@ -87,12 +85,19 @@ class GenerationService : Service() {
             return START_NOT_STICKY
         }
 
+        notifTitle = when (job.settings.backend) {
+            "colab" -> "Кадр · Google Colab"
+            "remote" -> "Кадр · Colab / LAN"
+            else -> "Кадр · Локальна генерація"
+        }
         val seq = GenerationBus.nextSeq()
-        val notif = buildNotification("Підготовка полотна…", 0, 0)
+        GenerationBus.update { GenerationUiState(isRunning = true, stageLabel = "Підготовка полотна…", jobSeq = seq) }
+        getSystemService(NotificationManager::class.java).cancel(GenerationNotifications.RESULT_ID)
+        val notif = GenerationNotifications.progress(this, notifTitle, "Підготовка полотна…", 0, 0)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            startForeground(GenerationNotifications.PROGRESS_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
-            startForeground(NOTIF_ID, notif)
+            startForeground(GenerationNotifications.PROGRESS_ID, notif)
         }
 
         acquireWakeLock()
@@ -107,7 +112,8 @@ class GenerationService : Service() {
                         isRunning = false,
                         cancelling = false,
                         stageLabel = "",
-                        error = "Помилка генерації: ${t.message ?: t.javaClass.simpleName}",
+                        cancelled = it.cancelling,
+                        error = if (it.cancelling) null else "Помилка генерації: ${t.message ?: t.javaClass.simpleName}",
                         jobSeq = seq
                     )
                 }
@@ -115,6 +121,9 @@ class GenerationService : Service() {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
                 releaseWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
+                runCatching {
+                    GenerationNotifications.postResult(this@GenerationService, seq, GenerationBus.state.value)
+                }.onFailure { Log.w("GenerationService", "Не вдалося показати сповіщення", it) }
                 stopSelf()
             }
         }
@@ -187,11 +196,9 @@ class GenerationService : Service() {
                 jobSeq = seq
             )
         }
-        postDoneNotification(elapsedSeconds, usedBackend, savedUriStr != null)
     }
 
     private fun runColabJob(seq: Long, job: GenerationJob) {
-        notifTitle = "Кадр · Google Colab"
         ColabIdleManager.cancelAutoSleep(this)
         val s = job.settings
         val auth = ColabAuthManager(this)
@@ -365,7 +372,6 @@ class GenerationService : Service() {
     }
 
     private fun runRemoteJob(seq: Long, job: GenerationJob) {
-        notifTitle = "Кадр · Colab / LAN"
         val s = job.settings
         if (s.remoteUrl.isBlank()) {
             GenerationBus.update {
@@ -493,7 +499,6 @@ class GenerationService : Service() {
             runRemoteJob(seq, job)
             return
         }
-        notifTitle = "Кадр · Локальна генерація"
         val preset = ModelCatalog.presetById(job.presetId)
         val storage = ModelStorage(this)
         val missing = storage.missingFiles(preset)
@@ -792,72 +797,10 @@ class GenerationService : Service() {
         }
     }
 
-    private fun ensureChannel() {
-        val nm = getSystemService(NotificationManager::class.java)
-        val ch = NotificationChannel(
-            CHANNEL_ID,
-            getString(R.string.notification_channel_gen),
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            setShowBadge(false)
-        }
-        nm.createNotificationChannel(ch)
-    }
-
-    private fun buildOpenMainIntent(): PendingIntent =
-        PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-    private fun buildNotification(text: String, completed: Int, total: Int): Notification {
-        val openIntent = buildOpenMainIntent()
-        val cancelIntent = PendingIntent.getService(
-            this, 1, Intent(this, GenerationService::class.java).apply { action = ACTION_CANCEL },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_expand)
-            .setContentTitle(notifTitle)
-            .setContentText(text)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(openIntent)
-            .addAction(0, getString(R.string.cancel), cancelIntent)
-
-        if (total > 0) {
-            builder.setProgress(total, completed.coerceIn(0, total), false)
-        } else {
-            builder.setProgress(0, 0, true)
-        }
-        return builder.build()
-    }
-
-    private fun postDoneNotification(elapsedSeconds: Double, usedBackend: String, saved: Boolean) {
-        val text = String.format(
-            Locale.US,
-            "%.1f с · %s%s",
-            elapsedSeconds,
-            usedBackend,
-            if (saved) " · збережено в Pictures/Kadr" else ""
-        )
-        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_expand)
-            .setContentTitle("Кадр · Готово")
-            .setContentText(text)
-            .setOngoing(false)
-            .setAutoCancel(true)
-            .setContentIntent(buildOpenMainIntent())
-            .build()
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(DONE_NOTIF_ID, notif)
-    }
-
     private fun updateNotification(text: String, completed: Int, total: Int) {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, buildNotification(text, completed, total))
+        nm.notify(GenerationNotifications.PROGRESS_ID,
+            GenerationNotifications.progress(this, notifTitle, text, completed, total))
     }
 
     private fun acquireWakeLock() {
@@ -882,9 +825,6 @@ class GenerationService : Service() {
     }
 
     companion object {
-        private const val CHANNEL_ID = "kadr_gen"
-        private const val NOTIF_ID = 4101
-        private const val DONE_NOTIF_ID = 4102
         const val ACTION_START = "ua.personal.kadr.action.START_GEN"
         const val ACTION_CANCEL = "ua.personal.kadr.action.CANCEL_GEN"
 

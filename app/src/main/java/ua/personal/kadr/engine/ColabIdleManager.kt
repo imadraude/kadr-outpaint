@@ -1,7 +1,6 @@
 package ua.personal.kadr.engine
 
 import android.app.AlarmManager
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -100,13 +99,7 @@ class ColabIdleStopReceiver : BroadcastReceiver() {
 
     private fun postStoppedNotification(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
-        val ch = NotificationChannel(
-            CHANNEL_ID,
-            context.getString(R.string.notification_channel_gen),
-            NotificationManager.IMPORTANCE_LOW
-        ).apply { setShowBadge(false) }
-        nm.createNotificationChannel(ch)
-
+        GenerationNotifications.register(appCtx)
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_expand)
             .setContentTitle("Кадр · Colab GPU зупинено")
@@ -118,7 +111,6 @@ class ColabIdleStopReceiver : BroadcastReceiver() {
     }
 
     companion object {
-        private const val CHANNEL_ID = "kadr_gen"
         private const val NOTIF_ID = 4103
     }
 }

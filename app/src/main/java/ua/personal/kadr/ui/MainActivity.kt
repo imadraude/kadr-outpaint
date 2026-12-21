@@ -47,6 +47,7 @@ import ua.personal.kadr.engine.ColabSessionStore
 import ua.personal.kadr.engine.EngineSettings
 import ua.personal.kadr.engine.GenerationBus
 import ua.personal.kadr.engine.GenerationJob
+import ua.personal.kadr.engine.GenerationNotifications
 import ua.personal.kadr.engine.GenerationService
 import ua.personal.kadr.engine.KadrNative
 import ua.personal.kadr.engine.RemoteOutpaintClient
@@ -90,7 +91,9 @@ class MainActivity : AppCompatActivity() {
 
     private val notifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* optional notification permission */ }
+    ) { granted ->
+        if (!granted) Toast.makeText(this, R.string.notification_permission_denied, Toast.LENGTH_LONG).show()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -701,6 +704,14 @@ class MainActivity : AppCompatActivity() {
         val dialog = BottomSheetDialog(this)
         val sb = SheetSettingsBinding.inflate(layoutInflater)
         dialog.setContentView(sb.root)
+        sb.btnResultNotifications.setOnClickListener {
+            val intent = GenerationNotifications.settingsIntent(this)
+            try {
+                startActivity(intent)
+            } catch (_: android.content.ActivityNotFoundException) {
+                startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            }
+        }
         dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
         dialog.behavior.skipCollapsed = true
         ViewCompat.setOnApplyWindowInsetsListener(sb.settingsContent) { v, insets ->

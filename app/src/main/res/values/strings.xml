@@ -14,6 +14,15 @@
     <string name="prompt_hint">Опис (необов’язково, англ.)…</string>
     <string name="ratio_free">Вільний</string>
     <string name="ratio_screen">Екран</string>
-    <string name="notification_channel_gen">Локальний аутпейнтинг</string>
+    <string name="notification_channel_gen">Перебіг генерації</string>
+    <string name="notification_channel_results">Готові зображення та помилки</string>
+    <string name="notification_results_settings">Сповіщення про результат і помилки</string>
+    <string name="notification_permission_denied">Сповіщення вимкнені. Увімкнути їх можна в параметрах «Кадра».</string>
+    <string name="notification_ready">Кадр · Зображення готове</string>
+    <string name="notification_ready_body">Збережено в Pictures/Kadr · %1$.1f с · %2$s</string>
+    <string name="notification_unsaved">Кадр · Не вдалося зберегти зображення</string>
+    <string name="notification_unsaved_body">Результат готовий. Відкрий «Кадр» і спробуй зберегти його ще раз.</string>
+    <string name="notification_failed">Кадр · Помилка генерації</string>
+    <string name="notification_failed_body">Відкрий «Кадр», щоб переглянути подробиці.</string>
     <string name="notification_channel_dl">Завантаження моделей</string>
 </resources>
