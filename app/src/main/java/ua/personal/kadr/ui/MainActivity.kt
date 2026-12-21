@@ -707,7 +707,7 @@ class MainActivity : AppCompatActivity() {
             val isFlux = sb.toggleRemoteModel.checkedButtonId == sb.btnRemoteFluxFill.id
             sb.colabAutoGroup.visibility = if (isColabMode) View.VISIBLE else View.GONE
             sb.lanManualGroup.visibility = if (isColabMode) View.GONE else View.VISIBLE
-            sb.etColabHfToken.visibility = View.GONE
+            sb.etColabHfToken.visibility = if (isColabMode) View.VISIBLE else View.GONE
             sb.sdxlColabTuningGroup.visibility = if (!isFlux) View.VISIBLE else View.GONE
         }
         fun refreshColabAccountUi() {

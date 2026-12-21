@@ -596,7 +596,7 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
         fun buildOutpaintScript(configJson: String): String {
             val cfgB64 = Base64.getEncoder().encodeToString(configJson.toByteArray(StandardCharsets.UTF_8))
             return """
-import base64, gc, json, os, subprocess, sys, threading, time
+import base64, contextlib, gc, json, os, subprocess, sys, threading, time
 
 _kadr_cfg = json.loads(base64.b64decode('$cfgB64').decode('utf-8'))
 _kadr_hb_stop = threading.Event()
@@ -654,6 +654,7 @@ try:
     os.environ['HF_XET_HIGH_PERFORMANCE'] = '1'
     os.environ['HF_HUB_ENABLE_HF_TRANSFER'] = '1'
     if _kadr_cfg.get('hf_token'):
+        os.environ.pop('HF_HUB_DISABLE_IMPLICIT_TOKEN', None)
         os.environ['HF_TOKEN'] = _kadr_cfg['hf_token']
     else:
         os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
@@ -682,14 +683,14 @@ try:
     _kadr_flux_prompt_cache = globals().setdefault('_kadr_flux_prompt_cache', {})
     _kadr_flux_dir = globals().setdefault('_kadr_flux_dir', {})
 
-    if globals().get('_kadr_worker_ver') != 7:
+    if globals().get('_kadr_worker_ver') != 8:
         for _k in list(_kadr_pipes.keys()):
             del _kadr_pipes[_k]
         _kadr_flux_prompt_cache.clear()
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        globals()['_kadr_worker_ver'] = 7
+        globals()['_kadr_worker_ver'] = 8
 
     _w = int(_kadr_cfg['width'])
     _h = int(_kadr_cfg['height'])
@@ -815,19 +816,23 @@ try:
         _in_np[_mask_np > 127] = _fill_rgb
         _flux_img = Image.fromarray(_in_np)
         _flux_gs = 25.0 if _kadr_cfg.get('has_custom_prompt') else 18.0
-        _out = _pipe(
-            prompt=None,
-            prompt_embeds=_pe_cpu.to(_kadr_device, dtype=_flux_dtype),
-            pooled_prompt_embeds=_ppe_cpu.to(_kadr_device, dtype=_flux_dtype),
-            image=_flux_img,
-            mask_image=_mask,
-            height=_h,
-            width=_w,
-            num_inference_steps=_steps,
-            guidance_scale=_flux_gs,
-            generator=_gen,
-            callback_on_step_end=_on_step
-        ).images[0]
+        if hasattr(_pipe.transformer, '_reset_stateful_cache'):
+            _pipe.transformer._reset_stateful_cache()
+        _cache_ctx = _pipe.transformer.cache_context('cond') if hasattr(_pipe.transformer, 'cache_context') else contextlib.nullcontext()
+        with _cache_ctx:
+            _out = _pipe(
+                prompt=None,
+                prompt_embeds=_pe_cpu.to(_kadr_device, dtype=_flux_dtype),
+                pooled_prompt_embeds=_ppe_cpu.to(_kadr_device, dtype=_flux_dtype),
+                image=_flux_img,
+                mask_image=_mask,
+                height=_h,
+                width=_w,
+                num_inference_steps=_steps,
+                guidance_scale=_flux_gs,
+                generator=_gen,
+                callback_on_step_end=_on_step
+            ).images[0]
         if float(np.asarray(_out).std()) < 0.5:
             raise RuntimeError('FP16 overflow (чорний кадр) — перемкніться на RealVisXL або зменшіть роздільність')
     else:
