@@ -18,6 +18,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -225,12 +226,18 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
                     if (idx < 0) break
                     val line = stdoutBuf.substring(0, idx).trimEnd('\r')
                     stdoutBuf.delete(0, idx + 1)
-                    if (line.isNotEmpty()) onStdoutLine(line)
+                    if (line.isNotEmpty()) {
+                        appendLog(line)
+                        onStdoutLine(line)
+                    }
                 }
                 if (forceRemainder && stdoutBuf.isNotEmpty()) {
                     val rem = stdoutBuf.toString().trim()
                     stdoutBuf.clear()
-                    if (rem.isNotEmpty()) onStdoutLine(rem)
+                    if (rem.isNotEmpty()) {
+                        appendLog(rem)
+                        onStdoutLine(rem)
+                    }
                 }
             }
         }
@@ -271,6 +278,7 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
                 "error" -> {
                     val ename = content.optString("ename", "Error")
                     val evalue = content.optString("evalue", "Unknown Python error")
+                    appendLog("ERR $ename: $evalue")
                     failureRef.compareAndSet(null, RuntimeException("$ename: $evalue"))
                 }
                 "execute_reply" -> {
@@ -450,6 +458,33 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
                             onProgress(stage, "$modelLabel · ${width}×${height}", 0, 0, 0f)
                         }
                     }
+                    line.startsWith("KADR_DL:") -> {
+                        if (!inStepsRef.get()) {
+                            val parts = line.removePrefix("KADR_DL:").trim().split(':')
+                            val doneMb = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                            val totalMb = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                            val sec = parts.getOrNull(2)?.toIntOrNull() ?: 0
+                            if (doneMb > 0 && totalMb > 0) {
+                                val pct = ((doneMb * 100L) / totalMb).toInt().coerceIn(1, 99)
+                                val detail = String.format(
+                                    Locale.US,
+                                    "%.1f / %.1f ГБ · %d с",
+                                    doneMb / 1024f,
+                                    totalMb / 1024f,
+                                    sec
+                                )
+                                onProgress(currentStageRef.get(), detail, pct, 100, 0f)
+                            } else if (sec > 0) {
+                                onProgress(
+                                    currentStageRef.get(),
+                                    "${sec} с · $modelLabel · ${width}×${height}",
+                                    0,
+                                    0,
+                                    0f
+                                )
+                            }
+                        }
+                    }
                     line.startsWith("KADR_HB:") -> {
                         if (!inStepsRef.get()) {
                             val sec = line.removePrefix("KADR_HB:").trim().toIntOrNull()
@@ -520,6 +555,25 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
 
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private const val MAX_LOG_LINES = 120
+        private val logLines = ArrayDeque<String>()
+
+        fun appendLog(line: String) {
+            val clean = line.trim().take(240)
+            if (clean.isEmpty()) return
+            synchronized(logLines) {
+                if (logLines.size >= MAX_LOG_LINES) logLines.removeFirst()
+                logLines.addLast(clean)
+            }
+        }
+
+        fun dumpLogs(): String = synchronized(logLines) {
+            logLines.joinToString("\n")
+        }
+
+        fun clearLogs() = synchronized(logLines) {
+            logLines.clear()
+        }
 
         private fun enc(s: String): String = URLEncoder.encode(s, StandardCharsets.UTF_8.name())
 
@@ -546,49 +600,77 @@ _kadr_cfg = json.loads(base64.b64decode('$cfgB64').decode('utf-8'))
 _kadr_hb_stop = threading.Event()
 _kadr_stage_t0 = [time.monotonic()]
 _kadr_in_steps = [False]
+_kadr_dl_repo = ['']
+_kadr_dl_total_mb = [0]
 
-def _set_stage(label):
+def _scan_hf_cache_mb(repo_id):
+    try:
+        blobs = os.path.join(
+            os.path.expanduser('~'), '.cache', 'huggingface', 'hub',
+            'models--' + repo_id.replace('/', '--'), 'blobs'
+        )
+        if not os.path.isdir(blobs):
+            return 0
+        total = 0
+        for name in os.listdir(blobs):
+            p = os.path.join(blobs, name)
+            if os.path.isfile(p) and not os.path.islink(p):
+                total += os.path.getsize(p)
+        return int(total // (1024 * 1024))
+    except Exception:
+        return 0
+
+def _set_stage(label, dl_repo='', dl_total_mb=0):
+    _kadr_dl_repo[0] = dl_repo
+    _kadr_dl_total_mb[0] = int(dl_total_mb)
     _kadr_stage_t0[0] = time.monotonic()
     _kadr_in_steps[0] = False
     print('KADR_STAGE:' + label, flush=True)
 
 def _kadr_heartbeat():
-    while not _kadr_hb_stop.wait(3.0):
+    while not _kadr_hb_stop.wait(2.0):
         elapsed = int(time.monotonic() - _kadr_stage_t0[0])
-        print(f'KADR_HB:{elapsed}', flush=True)
+        if _kadr_dl_repo[0] and _kadr_dl_total_mb[0] > 0:
+            done_mb = _scan_hf_cache_mb(_kadr_dl_repo[0])
+            print(f'KADR_DL:{done_mb}:{_kadr_dl_total_mb[0]}:{elapsed}', flush=True)
+        else:
+            print(f'KADR_HB:{elapsed}', flush=True)
 
 _kadr_hb_t = threading.Thread(target=_kadr_heartbeat, daemon=True)
 _kadr_hb_t.start()
 
 try:
+    os.environ['HF_XET_HIGH_PERFORMANCE'] = '1'
+    os.environ['HF_HUB_ENABLE_HF_TRANSFER'] = '1'
     if _kadr_cfg.get('hf_token'):
         os.environ['HF_TOKEN'] = _kadr_cfg['hf_token']
 
-    if not globals().get('_kadr_deps_v3'):
+    if not globals().get('_kadr_deps_v4'):
         _set_stage('Встановлення бібліотек…')
         subprocess.check_call([
             sys.executable, '-m', 'pip', 'install', '-q', '--upgrade',
             'diffusers', 'transformers', 'accelerate', 'safetensors', 'pillow',
-            'bitsandbytes', 'sentencepiece', 'protobuf'
+            'bitsandbytes', 'sentencepiece', 'protobuf', 'hf-xet', 'hf_transfer'
         ])
-        globals()['_kadr_deps_v3'] = True
+        globals()['_kadr_deps_v4'] = True
 
     import numpy as np
     import torch
     from PIL import Image
+    from huggingface_hub import snapshot_download
 
     _kadr_device = 'cuda' if torch.cuda.is_available() else 'cpu'
     _kadr_gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'
     _kadr_model = _kadr_cfg.get('model') or 'flux_fill'
     _kadr_pipes = globals().setdefault('_kadr_pipes', {})
 
-    if globals().get('_kadr_worker_ver') != 3:
+    if globals().get('_kadr_worker_ver') != 4:
         for _k in list(_kadr_pipes.keys()):
             del _kadr_pipes[_k]
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        globals()['_kadr_worker_ver'] = 3
+        globals()['_kadr_worker_ver'] = 4
 
     if _kadr_model not in _kadr_pipes:
         for _k in list(_kadr_pipes.keys()):
@@ -598,11 +680,14 @@ try:
             torch.cuda.empty_cache()
 
         if _kadr_model == 'flux_fill':
-            _set_stage('Завантаження FLUX.1-Fill NF4…')
+            _set_stage('Завантаження FLUX.1-Fill NF4…', 'CutePickle/FLUX.1-Fill-dev-nf4', 13780)
+            _local_dir = snapshot_download('CutePickle/FLUX.1-Fill-dev-nf4')
+            _set_stage('Завантаження ваг у GPU…')
             from diffusers import FluxFillPipeline
             _pipe = FluxFillPipeline.from_pretrained(
-                'CutePickle/FLUX.1-Fill-dev-nf4',
-                torch_dtype=torch.bfloat16
+                _local_dir,
+                torch_dtype=torch.bfloat16,
+                local_files_only=True
             )
             _set_stage('Підготовка FLUX.1-Fill на GPU…')
             if torch.cuda.is_available():
@@ -614,17 +699,21 @@ try:
         else:
             from diffusers import AutoencoderKL, DPMSolverMultistepScheduler, StableDiffusionXLControlNetUnionInpaintPipeline
             from diffusers.models.controlnets.controlnet_union import ControlNetUnionModel
-            _set_stage('Завантаження ControlNet ProMax (1/3)…')
+            _set_stage('Завантаження ControlNet ProMax (1/3)…', 'brad-twinkl/controlnet-union-sdxl-1.0-promax', 2500)
+            _cnet_dir = snapshot_download('brad-twinkl/controlnet-union-sdxl-1.0-promax')
             _cnet = ControlNetUnionModel.from_pretrained(
-                'brad-twinkl/controlnet-union-sdxl-1.0-promax',
-                torch_dtype=torch.float16
+                _cnet_dir,
+                torch_dtype=torch.float16,
+                local_files_only=True
             )
-            _set_stage('Завантаження SDXL VAE (2/3)…')
+            _set_stage('Завантаження SDXL VAE (2/3)…', 'madebyollin/sdxl-vae-fp16-fix', 340)
+            _vae_dir = snapshot_download('madebyollin/sdxl-vae-fp16-fix')
             _vae = AutoencoderKL.from_pretrained(
-                'madebyollin/sdxl-vae-fp16-fix',
-                torch_dtype=torch.float16
+                _vae_dir,
+                torch_dtype=torch.float16,
+                local_files_only=True
             )
-            _set_stage('Завантаження RealVisXL V5.0 (3/3)…')
+            _set_stage('Завантаження RealVisXL V5.0 (3/3)…', 'SG161222/RealVisXL_V5.0', 6900)
             _pipe = StableDiffusionXLControlNetUnionInpaintPipeline.from_pretrained(
                 'SG161222/RealVisXL_V5.0',
                 controlnet=_cnet,

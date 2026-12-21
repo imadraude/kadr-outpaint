@@ -1108,7 +1108,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
         db.tvDiagSummary.text = summary
-        val logs = if (KadrNative.isLoaded) KadrNative.nativeGetLogs().ifBlank { "Логів поки немає." } else "Нативний двигун недоступний."
+        val nativeLogs = if (KadrNative.isLoaded) KadrNative.nativeGetLogs().ifBlank { "Логів поки немає." } else "Нативний двигун недоступний."
+        val colabLogs = ColabKernelExecutor.dumpLogs()
+        val logs = if (colabLogs.isNotBlank()) {
+            "$nativeLogs\n\n--- Colab ---\n$colabLogs"
+        } else {
+            nativeLogs
+        }
         db.tvDiagLogs.text = logs
 
         db.btnCopyLogs.setOnClickListener {
