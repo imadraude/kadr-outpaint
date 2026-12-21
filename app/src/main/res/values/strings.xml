@@ -11,7 +11,7 @@
     <string name="models">Моделі</string>
     <string name="settings">Параметри</string>
     <string name="diagnostics">Залізо</string>
-    <string name="prompt_hint">Що домалювати (необов’язково, краще англійською)…</string>
+    <string name="prompt_hint">Опис (необов’язково, англ.)…</string>
     <string name="ratio_free">Вільний</string>
     <string name="ratio_screen">Екран</string>
     <string name="notification_channel_gen">Локальний аутпейнтинг</string>

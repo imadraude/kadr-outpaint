@@ -404,6 +404,7 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
         }.toString()
 
         val script = buildOutpaintScript(configJson)
+        val modelLabel = if (model == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"
         val gpuNameRef = AtomicReference(updatedSession.accelerator.ifBlank { "T4" })
         val currentStageRef = AtomicReference("Запуск скрипта на Colab…")
 
@@ -420,14 +421,19 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
                         val stage = line.removePrefix("KADR_STAGE:").trim()
                         if (stage.isNotEmpty()) {
                             currentStageRef.set(stage)
-                            onProgress(stage, updatedSession.accelerator, 0, 0)
+                            val detail = if (stage.contains("Завантаження") || stage.contains("Встановлення")) {
+                                "$modelLabel · перший запуск ~1–2 хв"
+                            } else {
+                                "$modelLabel · ${width}×${height}"
+                            }
+                            onProgress(stage, detail, 0, 0)
                         }
                     }
                     line.startsWith("KADR_STEP:") -> {
                         val parts = line.removePrefix("KADR_STEP:").trim().split('/')
                         val done = parts.getOrNull(0)?.toIntOrNull() ?: 0
                         val tot = parts.getOrNull(1)?.toIntOrNull() ?: steps
-                        onProgress("Генерація", "${updatedSession.accelerator} · $model", done, tot)
+                        onProgress("Генерація", "$modelLabel · ${width}×${height}", done, tot)
                     }
                     line.startsWith("KADR_DONE:") -> {
                         val g = line.removePrefix("KADR_DONE:").trim()
@@ -515,6 +521,7 @@ try:
         ])
         globals()['_kadr_deps_ok'] = True
 
+    import numpy as np
     import torch
     from PIL import Image
 
@@ -522,6 +529,14 @@ try:
     _kadr_gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'
     _kadr_model = _kadr_cfg.get('model') or 'sdxl_inpaint'
     _kadr_pipes = globals().setdefault('_kadr_pipes', {})
+
+    if globals().get('_kadr_worker_ver') != 2:
+        for _k in list(_kadr_pipes.keys()):
+            del _kadr_pipes[_k]
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        globals()['_kadr_worker_ver'] = 2
 
     if _kadr_model not in _kadr_pipes:
         for _k in list(_kadr_pipes.keys()):
@@ -540,12 +555,30 @@ try:
             )
             _pipe.enable_model_cpu_offload()
         else:
-            from diffusers import AutoPipelineForInpainting
-            _pipe = AutoPipelineForInpainting.from_pretrained(
-                'diffusers/stable-diffusion-xl-1.0-inpainting-0.1',
+            from diffusers import AutoencoderKL, DPMSolverMultistepScheduler, StableDiffusionXLControlNetUnionInpaintPipeline
+            from diffusers.models.controlnets.controlnet_union import ControlNetUnionModel
+            _cnet = ControlNetUnionModel.from_pretrained(
+                'brad-twinkl/controlnet-union-sdxl-1.0-promax',
+                torch_dtype=torch.float16
+            )
+            _vae = AutoencoderKL.from_pretrained(
+                'madebyollin/sdxl-vae-fp16-fix',
+                torch_dtype=torch.float16
+            )
+            _pipe = StableDiffusionXLControlNetUnionInpaintPipeline.from_pretrained(
+                'SG161222/RealVisXL_V5.0',
+                controlnet=_cnet,
+                vae=_vae,
                 torch_dtype=torch.float16,
                 variant='fp16'
-            ).to(_kadr_device)
+            )
+            _pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+                _pipe.scheduler.config,
+                use_karras_sigmas=True,
+                algorithm_type='dpmsolver++'
+            )
+            if torch.cuda.is_available():
+                _pipe.enable_model_cpu_offload()
             if hasattr(_pipe, 'enable_vae_slicing'):
                 _pipe.enable_vae_slicing()
         _kadr_pipes[_kadr_model] = _pipe
@@ -581,16 +614,26 @@ try:
             callback_on_step_end=_on_step
         ).images[0]
     else:
+        _cnet_np = np.array(_img)
+        _mask_np = np.array(_mask)
+        _cnet_np[_mask_np > 127] = 0
+        _cnet_img = Image.fromarray(_cnet_np)
+        _neg_base = _kadr_cfg.get('negative_prompt', '').strip()
+        _neg_extra = 'extra object, hat on head, floating object, artifacts'
+        _neg = f'{_neg_base}, {_neg_extra}' if _neg_base else _neg_extra
         _out = _pipe(
             prompt=_kadr_cfg['prompt'],
-            negative_prompt=_kadr_cfg.get('negative_prompt', ''),
+            negative_prompt=_neg,
             image=_img,
             mask_image=_mask,
+            control_image=[_cnet_img],
+            control_mode=[7],
+            controlnet_conditioning_scale=0.85,
             height=_h,
             width=_w,
             num_inference_steps=_steps,
-            guidance_scale=7.5,
-            strength=0.95,
+            guidance_scale=5.0,
+            strength=1.0,
             generator=_gen,
             callback_on_step_end=_on_step
         ).images[0]

@@ -207,10 +207,10 @@ class GenerationService : Service() {
             return
         }
 
-        val modelLabel = if (s.remoteModel == "flux_fill") "FLUX.1-Fill" else "SDXL Inpaint"
-        val steps = if (s.stepsOverride > 0) s.stepsOverride else if (s.remoteModel == "flux_fill") 24 else 20
+        val modelLabel = if (s.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"
+        val steps = if (s.stepsOverride > 0) s.stepsOverride else 28
         val prompt = s.userPrompt.trim().ifEmpty {
-            "seamless natural continuation of the photograph, matching lighting, colors, background and perspective, sharp focus"
+            "seamless natural continuation of the background and scene, matching lighting, colors and perspective, photorealistic, high detail"
         }
 
         GenerationBus.update {
@@ -242,7 +242,7 @@ class GenerationService : Service() {
             plan = job.plan,
             useGreenBorder = false,
             useMask = true,
-            maskOverlapPx = 8
+            maskOverlapPx = 12
         )
 
         val t0 = System.nanoTime()
@@ -367,10 +367,10 @@ class GenerationService : Service() {
             return
         }
 
-        val modelLabel = if (s.remoteModel == "flux_fill") "FLUX.1-Fill" else "SDXL Inpaint"
-        val steps = if (s.stepsOverride > 0) s.stepsOverride else if (s.remoteModel == "flux_fill") 24 else 20
+        val modelLabel = if (s.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"
+        val steps = if (s.stepsOverride > 0) s.stepsOverride else 28
         val prompt = s.userPrompt.trim().ifEmpty {
-            "seamless natural continuation of the photograph, matching lighting, colors, background and perspective, sharp focus"
+            "seamless natural continuation of the background and scene, matching lighting, colors and perspective, photorealistic, high detail"
         }
 
         GenerationBus.update {
@@ -401,7 +401,7 @@ class GenerationService : Service() {
             plan = job.plan,
             useGreenBorder = false,
             useMask = true,
-            maskOverlapPx = 8
+            maskOverlapPx = 12
         )
 
         val t0 = System.nanoTime()

@@ -331,7 +331,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshModelPill() {
         if (settings.backend == "colab") {
             val signedIn = ColabAuthManager(this).isSignedIn()
-            val modelName = if (settings.remoteModel == "flux_fill") "FLUX.1-Fill" else "SDXL"
+            val modelName = if (settings.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL"
             binding.tvModelPill.text = if (signedIn) "Colab T4 · $modelName" else "Colab · увійти"
             val dotColor = if (signedIn) R.color.status_ok else R.color.status_warn
             binding.viewModelDot.backgroundTintList = ContextCompat.getColorStateList(this, dotColor)
@@ -340,7 +340,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (settings.backend == "remote") {
             val ready = settings.remoteUrl.isNotBlank()
-            val modelName = if (settings.remoteModel == "flux_fill") "FLUX.1-Fill" else "SDXL"
+            val modelName = if (settings.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL"
             binding.tvModelPill.text = if (ready) "Colab/LAN · $modelName" else "Colab/LAN · вкажи URL"
             val dotColor = if (ready) R.color.status_ok else R.color.status_warn
             binding.viewModelDot.backgroundTintList = ContextCompat.getColorStateList(this, dotColor)
@@ -366,14 +366,17 @@ class MainActivity : AppCompatActivity() {
     private fun currentPlan(): GenerationPlan? {
         val bmp = currentBitmap ?: return null
         val preset = ModelCatalog.presetById(settings.activePresetId)
-        val align = if (settings.backend == "remote" || settings.backend == "colab") 64 else preset.pipeline.alignMultiple
+        val isCloud = settings.backend == "remote" || settings.backend == "colab"
+        val align = if (isCloud) 64 else preset.pipeline.alignMultiple
+        val workSide = if (isCloud) maxOf(settings.maxWorkSide, 1024) else settings.maxWorkSide
+        val smartCrop = if (isCloud) false else settings.smartCrop
         return OutpaintMath.buildGenerationPlan(
             origW = bmp.width,
             origH = bmp.height,
             bounds = binding.outpaintCanvas.bounds,
-            maxWorkSide = settings.maxWorkSide,
+            maxWorkSide = workSide,
             alignMultiple = align,
-            smartCrop = settings.smartCrop
+            smartCrop = smartCrop
         )
     }
 
@@ -404,8 +407,8 @@ class MainActivity : AppCompatActivity() {
             }
             binding.btnPrimaryAction.isEnabled = !running
             binding.tvBottomHint.text = when {
-                isColab -> "Colab T4 · ${if (settings.remoteModel == "flux_fill") "FLUX.1-Fill" else "SDXL Inpaint"}"
-                isRemote -> "Colab / LAN · ${if (settings.remoteModel == "flux_fill") "FLUX.1-Fill" else "SDXL Inpaint"}"
+                isColab -> "Colab T4 · ${if (settings.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"}"
+                isRemote -> "Colab / LAN · ${if (settings.remoteModel == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"}"
                 else -> "Вільно RAM: ${ram.availableMb} МБ · ${preset.shortTitle} (${preset.pipeline.defaultSteps} кр.)"
             }
             return
@@ -530,11 +533,21 @@ class MainActivity : AppCompatActivity() {
                         }
                         binding.outpaintCanvas.previewBitmap = st.previewBitmap
                         binding.btnPrimaryAction.isEnabled = false
+                        binding.btnPrimaryAction.alpha = 0.45f
                         binding.btnPrimaryAction.text = if (st.cancelling) "Скасування…" else "Виконується…"
+                        binding.etPrompt.isEnabled = false
+                        binding.etPrompt.alpha = 0.5f
+                        binding.btnTune.isEnabled = false
+                        binding.btnTune.alpha = 0.5f
                     } else {
                         binding.btnCancelGen.isEnabled = true
                         binding.btnCancelGen.text = getString(R.string.cancel)
                         binding.btnCancelGen.alpha = 1.0f
+                        binding.btnPrimaryAction.alpha = 1.0f
+                        binding.etPrompt.isEnabled = true
+                        binding.etPrompt.alpha = 1.0f
+                        binding.btnTune.isEnabled = true
+                        binding.btnTune.alpha = 1.0f
                         binding.outpaintCanvas.previewBitmap = null
                         updateDimensionsAndCta()
 
