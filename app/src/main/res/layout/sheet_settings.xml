@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:background="@color/surface_dock">
+    android:background="@color/surface_dock"
+    android:fillViewport="true">
 
     <LinearLayout
         android:id="@+id/settingsContent"
@@ -125,22 +126,22 @@
                 app:singleSelection="true">
 
                 <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnRemoteSdxl"
-                    style="@style/Widget.Kadr.RatioChip"
-                    android:layout_width="0dp"
-                    android:layout_height="36dp"
-                    android:layout_weight="1"
-                    android:maxLines="1"
-                    android:text="RealVisXL" />
-
-                <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnRemoteFluxFill"
                     style="@style/Widget.Kadr.RatioChip"
                     android:layout_width="0dp"
                     android:layout_height="36dp"
                     android:layout_weight="1"
                     android:maxLines="1"
-                    android:text="FLUX.1-Fill" />
+                    android:text="FLUX.1-Fill (SOTA)" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnRemoteSdxl"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:maxLines="1"
+                    android:text="RealVisXL (швидка)" />
             </com.google.android.material.button.MaterialButtonToggleGroup>
 
             <LinearLayout
@@ -204,36 +205,52 @@
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnColabCheck"
                         style="@style/Widget.Kadr.RatioChip"
-                        android:layout_width="wrap_content"
+                        android:layout_width="0dp"
                         android:layout_height="34dp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
-                        android:text="Статус GPU"
+                        android:layout_weight="1"
+                        android:maxLines="1"
+                        android:paddingStart="6dp"
+                        android:paddingEnd="6dp"
+                        android:text="Статус"
+                        android:textSize="11.5sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnColabRestartKernel"
+                        style="@style/Widget.Kadr.RatioChip"
+                        android:layout_width="0dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:maxLines="1"
+                        android:paddingStart="6dp"
+                        android:paddingEnd="6dp"
+                        android:text="Ядро ↻"
                         android:textSize="11.5sp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnColabStopGpu"
                         style="@style/Widget.Kadr.RatioChip"
-                        android:layout_width="wrap_content"
+                        android:layout_width="0dp"
                         android:layout_height="34dp"
                         android:layout_marginStart="6dp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
+                        android:layout_weight="1"
+                        android:maxLines="1"
+                        android:paddingStart="6dp"
+                        android:paddingEnd="6dp"
                         android:text="Стоп GPU"
                         android:textSize="11.5sp" />
-
-                    <TextView
-                        android:id="@+id/tvColabStatus"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="8dp"
-                        android:layout_weight="1"
-                        android:ellipsize="end"
-                        android:maxLines="2"
-                        android:text="Безкоштовна T4 GPU"
-                        android:textColor="@color/text_muted"
-                        android:textSize="11sp" />
                 </LinearLayout>
+
+                <TextView
+                    android:id="@+id/tvColabStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:ellipsize="end"
+                    android:maxLines="2"
+                    android:text="Безкоштовна T4 GPU"
+                    android:textColor="@color/text_muted"
+                    android:textSize="11sp" />
             </LinearLayout>
 
             <LinearLayout
@@ -312,93 +329,340 @@
             </LinearLayout>
         </LinearLayout>
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            android:text="Режим пам’яті для ваг"
-            android:textColor="@color/text_secondary"
-            android:textSize="12sp" />
-
-        <com.google.android.material.button.MaterialButtonToggleGroup
-            android:id="@+id/toggleRamMode"
+        <LinearLayout
+            android:id="@+id/colabTuningGroup"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            app:selectionRequired="true"
-            app:singleSelection="true">
+            android:orientation="vertical"
+            android:visibility="gone">
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnRamDisk"
-                style="@style/Widget.Kadr.RatioChip"
-                android:layout_width="0dp"
-                android:layout_height="40dp"
-                android:layout_weight="1"
-                android:maxLines="1"
-                android:paddingStart="8dp"
-                android:paddingEnd="8dp"
-                android:text="Диск (mmap)" />
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="Робоча сторона (Colab T4)"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnRamCpu"
-                style="@style/Widget.Kadr.RatioChip"
-                android:layout_width="0dp"
-                android:layout_height="40dp"
-                android:layout_weight="1"
-                android:maxLines="1"
-                android:paddingStart="8dp"
-                android:paddingEnd="8dp"
-                android:text="RAM (швидше)" />
-        </com.google.android.material.button.MaterialButtonToggleGroup>
+            <com.google.android.material.button.MaterialButtonToggleGroup
+                android:id="@+id/toggleColabWorkSide"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                app:selectionRequired="true"
+                app:singleSelection="true">
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            android:text="Робоча довга сторона (баланс якості та RAM)"
-            android:textColor="@color/text_secondary"
-            android:textSize="12sp" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnColabSide1024"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:text="1024" />
 
-        <com.google.android.material.button.MaterialButtonToggleGroup
-            android:id="@+id/toggleWorkSide"
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnColabSide1280"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:text="1280" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnColabSide1536"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:text="1536" />
+            </com.google.android.material.button.MaterialButtonToggleGroup>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="Авто-сон GPU (економія квоти Colab)"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
+            <com.google.android.material.button.MaterialButtonToggleGroup
+                android:id="@+id/toggleColabSleep"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                app:selectionRequired="true"
+                app:singleSelection="true">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSleepOff"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:text="Вимк" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSleep5"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:text="5 хв" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSleep10"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:text="10 хв" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSleep20"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:text="20 хв" />
+            </com.google.android.material.button.MaterialButtonToggleGroup>
+
+            <LinearLayout
+                android:id="@+id/sdxlColabTuningGroup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="horizontal">
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="CFG Scale (точність промпту)"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+                    <TextView
+                        android:id="@+id/tvColabCfgVal"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFeatureSettings="tnum"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+                <com.google.android.material.slider.Slider
+                    android:id="@+id/sliderColabCfg"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:stepSize="0.5"
+                    android:valueFrom="2.0"
+                    android:valueTo="9.0" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Сила ControlNet (прив’язка до фото)"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+                    <TextView
+                        android:id="@+id/tvColabControlVal"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFeatureSettings="tnum"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+                <com.google.android.material.slider.Slider
+                    android:id="@+id/sliderColabControl"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:stepSize="0.05"
+                    android:valueFrom="0.40"
+                    android:valueTo="1.00" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/localOnlyGroup"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            app:selectionRequired="true"
-            app:singleSelection="true">
+            android:orientation="vertical">
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnSide640"
-                style="@style/Widget.Kadr.RatioChip"
-                android:layout_width="0dp"
-                android:layout_height="38dp"
-                android:layout_weight="1"
-                android:text="640" />
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="Режим пам’яті для ваг"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnSide768"
-                style="@style/Widget.Kadr.RatioChip"
-                android:layout_width="0dp"
-                android:layout_height="38dp"
-                android:layout_weight="1"
-                android:text="768" />
+            <com.google.android.material.button.MaterialButtonToggleGroup
+                android:id="@+id/toggleRamMode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                app:selectionRequired="true"
+                app:singleSelection="true">
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnSide896"
-                style="@style/Widget.Kadr.RatioChip"
-                android:layout_width="0dp"
-                android:layout_height="38dp"
-                android:layout_weight="1"
-                android:text="896" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnRamDisk"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_weight="1"
+                    android:maxLines="1"
+                    android:paddingStart="8dp"
+                    android:paddingEnd="8dp"
+                    android:text="Диск (mmap)" />
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnSide1024"
-                style="@style/Widget.Kadr.RatioChip"
-                android:layout_width="0dp"
-                android:layout_height="38dp"
-                android:layout_weight="1"
-                android:text="1024" />
-        </com.google.android.material.button.MaterialButtonToggleGroup>
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnRamCpu"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_weight="1"
+                    android:maxLines="1"
+                    android:paddingStart="8dp"
+                    android:paddingEnd="8dp"
+                    android:text="RAM (швидше)" />
+            </com.google.android.material.button.MaterialButtonToggleGroup>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="Робоча довга сторона (баланс якості та RAM)"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
+            <com.google.android.material.button.MaterialButtonToggleGroup
+                android:id="@+id/toggleWorkSide"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                app:selectionRequired="true"
+                app:singleSelection="true">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSide640"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:text="640" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSide768"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:text="768" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSide896"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:text="896" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSide1024"
+                    style="@style/Widget.Kadr.RatioChip"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:text="1024" />
+            </com.google.android.material.button.MaterialButtonToggleGroup>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Сила Outpaint LoRA (FLUX.2)"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+                <TextView
+                    android:id="@+id/tvLoraVal"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFeatureSettings="tnum"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp" />
+            </LinearLayout>
+            <com.google.android.material.slider.Slider
+                android:id="@+id/sliderLora"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:stepSize="0.05"
+                android:valueFrom="0.5"
+                android:valueTo="1.5" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Потоки CPU"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+                <TextView
+                    android:id="@+id/tvThreadsVal"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFeatureSettings="tnum"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp" />
+            </LinearLayout>
+            <com.google.android.material.slider.Slider
+                android:id="@+id/sliderThreads"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:stepSize="1"
+                android:valueFrom="2"
+                android:valueTo="8" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/swAutoFallback"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Автоперемикання Vulkan → CPU при збої"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/swSmartCrop"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Розумне вікно (швидше для 1–2 країв)"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/swPreview"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Живе прев’ю кроків"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp" />
+        </LinearLayout>
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -426,34 +690,7 @@
             android:layout_height="wrap_content"
             android:stepSize="1"
             android:valueFrom="0"
-            android:valueTo="30" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal">
-            <TextView
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="Сила Outpaint LoRA (FLUX.2)"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp" />
-            <TextView
-                android:id="@+id/tvLoraVal"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:fontFeatureSettings="tnum"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp" />
-        </LinearLayout>
-        <com.google.android.material.slider.Slider
-            android:id="@+id/sliderLora"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:stepSize="0.05"
-            android:valueFrom="0.5"
-            android:valueTo="1.5" />
+            android:valueTo="50" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -482,41 +719,6 @@
             android:valueFrom="0"
             android:valueTo="48" />
 
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal">
-            <TextView
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="Потоки CPU"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp" />
-            <TextView
-                android:id="@+id/tvThreadsVal"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:fontFeatureSettings="tnum"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp" />
-        </LinearLayout>
-        <com.google.android.material.slider.Slider
-            android:id="@+id/sliderThreads"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:stepSize="1"
-            android:valueFrom="2"
-            android:valueTo="8" />
-
-        <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/swAutoFallback"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="Автоперемикання Vulkan → CPU при збої"
-            android:textColor="@color/text_primary"
-            android:textSize="13sp" />
-
         <com.google.android.material.materialswitch.MaterialSwitch
             android:id="@+id/swColorMatch"
             android:layout_width="match_parent"
@@ -530,22 +732,6 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="Зберігати оригінал у повній роздільності"
-            android:textColor="@color/text_primary"
-            android:textSize="13sp" />
-
-        <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/swSmartCrop"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="Розумне вікно (швидше для 1–2 країв)"
-            android:textColor="@color/text_primary"
-            android:textSize="13sp" />
-
-        <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/swPreview"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="Живе прев’ю кроків"
             android:textColor="@color/text_primary"
             android:textSize="13sp" />
 
@@ -582,4 +768,4 @@
             app:backgroundTint="@color/accent_nothing"
             app:cornerRadius="14dp" />
     </LinearLayout>
-</ScrollView>
+</androidx.core.widget.NestedScrollView>

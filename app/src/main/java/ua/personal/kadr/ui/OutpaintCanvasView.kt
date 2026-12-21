@@ -165,9 +165,9 @@ class OutpaintCanvasView @JvmOverloads constructor(
     private var activeStartBounds = bounds
 
     private fun computeTransform(bmpW: Float, bmpH: Float) {
-        val padSides = 26f * density
+        val padSides = 32f * density
         val padTop = 46f * density
-        val padBottom = 26f * density
+        val padBottom = 32f * density
         val availW = max(1f, width - padSides * 2f)
         val availH = max(1f, height - padTop - padBottom)
         val fw = max(1f, bounds.width)

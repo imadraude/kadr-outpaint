@@ -20,8 +20,12 @@ data class EngineSettings(
     val previewEnabled: Boolean = false,
     val remoteUrl: String = "",
     val remoteToken: String = "",
-    val remoteModel: String = "sdxl_inpaint", // "sdxl_inpaint" | "flux_fill"
+    val remoteModel: String = "flux_fill", // "flux_fill" | "sdxl_inpaint"
     val colabHfToken: String = "",
+    val colabWorkSide: Int = 1024,
+    val colabCfgScale: Float = 5.0f,
+    val colabControlScale: Float = 0.85f,
+    val colabIdleSleepMin: Int = 10,
     val userPrompt: String = "",
     val negativePrompt: String = "blurry, seam, border, wall, photo frame, picture frame, canvas, green border, frame, distortion, watermark",
     val seed: Long = -1L
@@ -59,6 +63,9 @@ class SettingsStore(context: Context) {
                 editor.putString("backend", "vulkan0")
                 editor.putString("params_backend", "disk")
             }
+            if (version < 6) {
+                editor.putString("remote_model", "flux_fill")
+            }
             editor.putInt("schema_version", CURRENT_SCHEMA_VERSION)
             editor.apply()
         }
@@ -79,8 +86,12 @@ class SettingsStore(context: Context) {
             previewEnabled = prefs.getBoolean("preview_enabled", false),
             remoteUrl = prefs.getString("remote_url", "") ?: "",
             remoteToken = prefs.getString("remote_token", "") ?: "",
-            remoteModel = prefs.getString("remote_model", "sdxl_inpaint") ?: "sdxl_inpaint",
+            remoteModel = prefs.getString("remote_model", "flux_fill") ?: "flux_fill",
             colabHfToken = prefs.getString("colab_hf_token", "") ?: "",
+            colabWorkSide = prefs.getInt("colab_work_side", 1024),
+            colabCfgScale = prefs.getFloat("colab_cfg_scale", 5.0f),
+            colabControlScale = prefs.getFloat("colab_control_scale", 0.85f),
+            colabIdleSleepMin = prefs.getInt("colab_idle_sleep_min", 10),
             userPrompt = prefs.getString("user_prompt", "") ?: "",
             negativePrompt = prefs.getString(
                 "negative_prompt",
@@ -111,6 +122,10 @@ class SettingsStore(context: Context) {
             .putString("remote_token", s.remoteToken)
             .putString("remote_model", s.remoteModel)
             .putString("colab_hf_token", s.colabHfToken)
+            .putInt("colab_work_side", s.colabWorkSide)
+            .putFloat("colab_cfg_scale", s.colabCfgScale)
+            .putFloat("colab_control_scale", s.colabControlScale)
+            .putInt("colab_idle_sleep_min", s.colabIdleSleepMin)
             .putString("user_prompt", s.userPrompt)
             .putString("negative_prompt", s.negativePrompt)
             .putLong("seed", s.seed)
@@ -118,6 +133,6 @@ class SettingsStore(context: Context) {
     }
 
     companion object {
-        private const val CURRENT_SCHEMA_VERSION = 5
+        private const val CURRENT_SCHEMA_VERSION = 6
     }
 }

@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 
 class ColabKernelExecutor(private val http: OkHttpClient) {
 
@@ -165,6 +166,25 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
             .post("{}".toRequestBody(JSON_MEDIA))
             .build()
         runCatching { http.newCall(req).execute().close() }
+    }
+
+    fun restartKernel(proxyUrl: String, proxyToken: String, kernelId: String) {
+        if (kernelId.isBlank()) error("Немає активного ядра")
+        val cleanBase = proxyUrl.trimEnd('/')
+        val url = "$cleanBase/api/kernels/${enc(kernelId)}/restart?authuser=0&colab-runtime-proxy-token=${enc(proxyToken)}"
+        val req = Request.Builder()
+            .url(url)
+            .header("X-Colab-Client-Agent", ColabApiClient.CLIENT_AGENT)
+            .header("X-Colab-Runtime-Proxy-Token", proxyToken)
+            .header("Authorization", "Bearer $proxyToken")
+            .post("{}".toRequestBody(JSON_MEDIA))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                error("Restart ядра HTTP ${resp.code}: ${raw.take(200)}")
+            }
+        }
     }
 
     fun executeCode(
@@ -374,15 +394,17 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
         steps: Int,
         seed: Long,
         hfToken: String,
-        onProgress: (stage: String, detail: String, completed: Int, total: Int) -> Unit,
+        cfgScale: Float = 5.0f,
+        controlScale: Float = 0.85f,
+        onProgress: (stage: String, detail: String, completed: Int, total: Int, stepSeconds: Float) -> Unit,
         onCancelHandle: (() -> Unit) -> Unit
     ): Pair<Bitmap, String> {
-        onProgress("Підключення до ядра…", session.accelerator, 0, 0)
+        onProgress("Підключення до ядра…", session.accelerator, 0, 0, 0f)
         val kernelId = ensureKernel(session.proxyUrl, session.proxyToken, session.kernelId)
         val updatedSession = session.copy(kernelId = kernelId)
         sessionStore.save(updatedSession)
 
-        onProgress("Відправка фото на Colab…", "${width}×${height}", 0, 0)
+        onProgress("Відправка фото на Colab…", "${width}×${height}", 0, 0, 0f)
         uploadFile(updatedSession.proxyUrl, updatedSession.proxyToken, "content/kadr_in.png", bitmapToPng(inputBitmap))
         val maskBytes = if (maskGray != null && maskGray.size == width * height) {
             grayMaskToPng(maskGray, width, height)
@@ -401,12 +423,15 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
             put("steps", steps)
             put("seed", seed)
             put("hf_token", hfToken.trim())
+            put("cfg_scale", cfgScale.toDouble())
+            put("control_scale", controlScale.toDouble())
         }.toString()
 
         val script = buildOutpaintScript(configJson)
-        val modelLabel = if (model == "flux_fill") "FLUX.1-Fill" else "RealVisXL Outpaint"
+        val modelLabel = if (model == "flux_fill") "FLUX.1-Fill NF4" else "RealVisXL Outpaint"
         val gpuNameRef = AtomicReference(updatedSession.accelerator.ifBlank { "T4" })
         val currentStageRef = AtomicReference("Запуск скрипта на Colab…")
+        val inStepsRef = AtomicBoolean(false)
 
         executeCode(
             proxyUrl = updatedSession.proxyUrl,
@@ -420,20 +445,40 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
                     line.startsWith("KADR_STAGE:") -> {
                         val stage = line.removePrefix("KADR_STAGE:").trim()
                         if (stage.isNotEmpty()) {
+                            inStepsRef.set(false)
                             currentStageRef.set(stage)
-                            val detail = if (stage.contains("Завантаження") || stage.contains("Встановлення")) {
-                                "$modelLabel · перший запуск ~1–2 хв"
-                            } else {
-                                "$modelLabel · ${width}×${height}"
+                            onProgress(stage, "$modelLabel · ${width}×${height}", 0, 0, 0f)
+                        }
+                    }
+                    line.startsWith("KADR_HB:") -> {
+                        if (!inStepsRef.get()) {
+                            val sec = line.removePrefix("KADR_HB:").trim().toIntOrNull()
+                            if (sec != null && sec > 0) {
+                                onProgress(
+                                    currentStageRef.get(),
+                                    "${sec} с · $modelLabel · ${width}×${height}",
+                                    0,
+                                    0,
+                                    0f
+                                )
                             }
-                            onProgress(stage, detail, 0, 0)
                         }
                     }
                     line.startsWith("KADR_STEP:") -> {
-                        val parts = line.removePrefix("KADR_STEP:").trim().split('/')
-                        val done = parts.getOrNull(0)?.toIntOrNull() ?: 0
-                        val tot = parts.getOrNull(1)?.toIntOrNull() ?: steps
-                        onProgress("Генерація", "$modelLabel · ${width}×${height}", done, tot)
+                        inStepsRef.set(true)
+                        val body = line.removePrefix("KADR_STEP:").trim()
+                        val parts = body.split(':')
+                        val stepParts = parts[0].split('/')
+                        val done = stepParts.getOrNull(0)?.toIntOrNull() ?: 0
+                        val tot = stepParts.getOrNull(1)?.toIntOrNull() ?: steps
+                        val stepSec = parts.getOrNull(1)?.toFloatOrNull() ?: 0f
+                        val detail = if (stepSec > 0f && done in 1 until tot) {
+                            val eta = ((tot - done) * stepSec).roundToInt()
+                            "~${eta} с залишилось · $modelLabel · ${width}×${height}"
+                        } else {
+                            "$modelLabel · ${width}×${height}"
+                        }
+                        onProgress("Генерація", detail, done, tot, stepSec)
                     }
                     line.startsWith("KADR_DONE:") -> {
                         val g = line.removePrefix("KADR_DONE:").trim()
@@ -444,7 +489,7 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
             onCancelHandle = onCancelHandle
         )
 
-        onProgress("Завантаження результату…", gpuNameRef.get(), steps, steps)
+        onProgress("Завантаження результату…", gpuNameRef.get(), steps, steps, 0f)
         val outBytes = downloadFile(updatedSession.proxyUrl, updatedSession.proxyToken, "content/kadr_out.png")
         val outBmp = BitmapFactory.decodeByteArray(outBytes, 0, outBytes.size)
             ?: error("Не вдалося декодувати PNG із Colab")
@@ -499,11 +544,18 @@ import base64, gc, json, os, subprocess, sys, threading, time
 
 _kadr_cfg = json.loads(base64.b64decode('$cfgB64').decode('utf-8'))
 _kadr_hb_stop = threading.Event()
-_kadr_hb_label = ['Підготовка…']
+_kadr_stage_t0 = [time.monotonic()]
+_kadr_in_steps = [False]
+
+def _set_stage(label):
+    _kadr_stage_t0[0] = time.monotonic()
+    _kadr_in_steps[0] = False
+    print('KADR_STAGE:' + label, flush=True)
 
 def _kadr_heartbeat():
-    while not _kadr_hb_stop.wait(10.0):
-        print('KADR_STAGE:' + _kadr_hb_label[0], flush=True)
+    while not _kadr_hb_stop.wait(3.0):
+        elapsed = int(time.monotonic() - _kadr_stage_t0[0])
+        print(f'KADR_HB:{elapsed}', flush=True)
 
 _kadr_hb_t = threading.Thread(target=_kadr_heartbeat, daemon=True)
 _kadr_hb_t.start()
@@ -512,14 +564,14 @@ try:
     if _kadr_cfg.get('hf_token'):
         os.environ['HF_TOKEN'] = _kadr_cfg['hf_token']
 
-    if not globals().get('_kadr_deps_ok'):
-        _kadr_hb_label[0] = 'Встановлення diffusers…'
-        print('KADR_STAGE:' + _kadr_hb_label[0], flush=True)
+    if not globals().get('_kadr_deps_v3'):
+        _set_stage('Встановлення бібліотек…')
         subprocess.check_call([
             sys.executable, '-m', 'pip', 'install', '-q', '--upgrade',
-            'diffusers', 'transformers', 'accelerate', 'safetensors', 'pillow'
+            'diffusers', 'transformers', 'accelerate', 'safetensors', 'pillow',
+            'bitsandbytes', 'sentencepiece', 'protobuf'
         ])
-        globals()['_kadr_deps_ok'] = True
+        globals()['_kadr_deps_v3'] = True
 
     import numpy as np
     import torch
@@ -527,16 +579,16 @@ try:
 
     _kadr_device = 'cuda' if torch.cuda.is_available() else 'cpu'
     _kadr_gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'
-    _kadr_model = _kadr_cfg.get('model') or 'sdxl_inpaint'
+    _kadr_model = _kadr_cfg.get('model') or 'flux_fill'
     _kadr_pipes = globals().setdefault('_kadr_pipes', {})
 
-    if globals().get('_kadr_worker_ver') != 2:
+    if globals().get('_kadr_worker_ver') != 3:
         for _k in list(_kadr_pipes.keys()):
             del _kadr_pipes[_k]
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        globals()['_kadr_worker_ver'] = 2
+        globals()['_kadr_worker_ver'] = 3
 
     if _kadr_model not in _kadr_pipes:
         for _k in list(_kadr_pipes.keys()):
@@ -545,26 +597,34 @@ try:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        _kadr_hb_label[0] = 'Завантаження моделі…'
-        print('KADR_STAGE:' + _kadr_hb_label[0], flush=True)
         if _kadr_model == 'flux_fill':
+            _set_stage('Завантаження FLUX.1-Fill NF4…')
             from diffusers import FluxFillPipeline
             _pipe = FluxFillPipeline.from_pretrained(
-                'black-forest-labs/FLUX.1-Fill-dev',
+                'CutePickle/FLUX.1-Fill-dev-nf4',
                 torch_dtype=torch.bfloat16
             )
-            _pipe.enable_model_cpu_offload()
+            _set_stage('Підготовка FLUX.1-Fill на GPU…')
+            if torch.cuda.is_available():
+                _pipe.enable_model_cpu_offload()
+            if hasattr(_pipe, 'enable_vae_slicing'):
+                _pipe.enable_vae_slicing()
+            if hasattr(_pipe, 'enable_vae_tiling'):
+                _pipe.enable_vae_tiling()
         else:
             from diffusers import AutoencoderKL, DPMSolverMultistepScheduler, StableDiffusionXLControlNetUnionInpaintPipeline
             from diffusers.models.controlnets.controlnet_union import ControlNetUnionModel
+            _set_stage('Завантаження ControlNet ProMax (1/3)…')
             _cnet = ControlNetUnionModel.from_pretrained(
                 'brad-twinkl/controlnet-union-sdxl-1.0-promax',
                 torch_dtype=torch.float16
             )
+            _set_stage('Завантаження SDXL VAE (2/3)…')
             _vae = AutoencoderKL.from_pretrained(
                 'madebyollin/sdxl-vae-fp16-fix',
                 torch_dtype=torch.float16
             )
+            _set_stage('Завантаження RealVisXL V5.0 (3/3)…')
             _pipe = StableDiffusionXLControlNetUnionInpaintPipeline.from_pretrained(
                 'SG161222/RealVisXL_V5.0',
                 controlnet=_cnet,
@@ -572,6 +632,7 @@ try:
                 torch_dtype=torch.float16,
                 variant='fp16'
             )
+            _set_stage('Підготовка пайплайна на GPU…')
             _pipe.scheduler = DPMSolverMultistepScheduler.from_config(
                 _pipe.scheduler.config,
                 use_karras_sigmas=True,
@@ -594,22 +655,31 @@ try:
     if _seed >= 0:
         _gen = _gen.manual_seed(_seed)
 
-    _kadr_hb_label[0] = 'Генерація…'
-    print(f'KADR_STEP:0/{_steps}', flush=True)
+    _kadr_in_steps[0] = True
+    _step_t = [time.monotonic()]
+    print(f'KADR_STEP:0/{_steps}:0.00', flush=True)
 
     def _on_step(pipe, step_idx, timestep, callback_kwargs):
-        print(f'KADR_STEP:{step_idx + 1}/{_steps}', flush=True)
+        _now = time.monotonic()
+        _dt = _now - _step_t[0]
+        _step_t[0] = _now
+        print(f'KADR_STEP:{step_idx + 1}/{_steps}:{_dt:.2f}', flush=True)
         return callback_kwargs
 
     if _kadr_model == 'flux_fill':
+        _in_np = np.array(_img)
+        _mask_np = np.array(_mask)
+        _in_np[_mask_np > 127] = 0
+        _flux_img = Image.fromarray(_in_np)
         _out = _pipe(
             prompt=_kadr_cfg['prompt'],
-            image=_img,
+            image=_flux_img,
             mask_image=_mask,
             height=_h,
             width=_w,
             num_inference_steps=_steps,
             guidance_scale=30.0,
+            max_sequence_length=256,
             generator=_gen,
             callback_on_step_end=_on_step
         ).images[0]
@@ -628,20 +698,33 @@ try:
             mask_image=_mask,
             control_image=[_cnet_img],
             control_mode=[7],
-            controlnet_conditioning_scale=0.85,
+            controlnet_conditioning_scale=float(_kadr_cfg.get('control_scale', 0.85)),
             height=_h,
             width=_w,
             num_inference_steps=_steps,
-            guidance_scale=5.0,
+            guidance_scale=float(_kadr_cfg.get('cfg_scale', 5.0)),
             strength=1.0,
             generator=_gen,
             callback_on_step_end=_on_step
         ).images[0]
 
+    _set_stage('Збереження PNG на Colab…')
     _out.save('/content/kadr_out.png', format='PNG')
     print('KADR_DONE:' + _kadr_gpu, flush=True)
 finally:
     _kadr_hb_stop.set()
+    for _tmp_name in ('_out', '_img', '_mask', '_flux_img', '_cnet_img'):
+        globals().pop(_tmp_name, None)
+    try:
+        del _out, _img, _mask
+    except Exception:
+        pass
+    gc.collect()
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 """.trimIndent()
         }
     }

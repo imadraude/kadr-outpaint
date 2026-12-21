@@ -60,6 +60,12 @@ class ColabSessionStore(context: Context) {
             .apply()
     }
 
+    fun setSleepAtMs(ts: Long) {
+        prefs.edit().putLong("sleep_at_ms", ts).apply()
+    }
+
+    fun getSleepAtMs(): Long = prefs.getLong("sleep_at_ms", 0L)
+
     fun clear() {
         prefs.edit().clear().apply()
     }

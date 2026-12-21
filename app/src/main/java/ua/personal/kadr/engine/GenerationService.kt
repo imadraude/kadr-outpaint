@@ -192,6 +192,7 @@ class GenerationService : Service() {
 
     private fun runColabJob(seq: Long, job: GenerationJob) {
         notifTitle = "Кадр · Google Colab"
+        ColabIdleManager.cancelAutoSleep(this)
         val s = job.settings
         val auth = ColabAuthManager(this)
         if (!auth.isSignedIn()) {
@@ -274,7 +275,9 @@ class GenerationService : Service() {
                 steps = steps,
                 seed = s.seed,
                 hfToken = s.colabHfToken,
-                onProgress = { stage, detail, completed, total ->
+                cfgScale = s.colabCfgScale,
+                controlScale = s.colabControlScale,
+                onProgress = { stage, detail, completed, total, stepSec ->
                     if (!GenerationBus.state.value.cancelling) {
                         GenerationBus.update {
                             it.copy(
@@ -282,10 +285,19 @@ class GenerationService : Service() {
                                 detail = detail,
                                 completed = completed,
                                 total = total,
+                                stepSeconds = if (stepSec > 0f) stepSec else it.stepSeconds,
                                 activeBackend = "Colab ${session.accelerator}"
                             )
                         }
-                        val nText = if (total > 0) "$stage $completed/$total" else stage
+                        val nText = if (total > 0) {
+                            if (stepSec > 0f) {
+                                String.format(Locale.US, "%s %d/%d · %.1f с/кр", stage, completed, total, stepSec)
+                            } else {
+                                "$stage $completed/$total"
+                            }
+                        } else {
+                            stage
+                        }
                         updateNotification(nText, completed, total)
                     }
                 },
@@ -320,6 +332,9 @@ class GenerationService : Service() {
             return
         } finally {
             activeColabCancel = null
+            if (s.colabIdleSleepMin > 0 && ColabSessionStore(this).load() != null) {
+                ColabIdleManager.scheduleAutoSleep(this, s.colabIdleSleepMin)
+            }
         }
 
         prepared.previewBitmap.recycle()

@@ -27,6 +27,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -40,6 +41,8 @@ import ua.personal.kadr.databinding.SheetDiagnosticsBinding
 import ua.personal.kadr.databinding.SheetSettingsBinding
 import ua.personal.kadr.engine.ColabApiClient
 import ua.personal.kadr.engine.ColabAuthManager
+import ua.personal.kadr.engine.ColabIdleManager
+import ua.personal.kadr.engine.ColabKernelExecutor
 import ua.personal.kadr.engine.ColabSessionStore
 import ua.personal.kadr.engine.EngineSettings
 import ua.personal.kadr.engine.GenerationBus
@@ -225,6 +228,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun selectRatio(preset: RatioPreset) {
+        if (GenerationBus.state.value.isRunning) return
         activeRatioId = preset.id
         ratioButtons.forEach { (id, b) -> b.isChecked = (id == preset.id) }
         binding.outpaintCanvas.lockedRatio = preset.ratio
@@ -254,7 +258,10 @@ class MainActivity : AppCompatActivity() {
                 binding.outpaintCanvas.resultBitmap = null
                 binding.outpaintCanvas.previewBitmap = null
                 binding.outpaintCanvas.originalBitmap = bmp
-                binding.outpaintCanvas.bounds = OutpaintMath.initialExpandBounds(bmp.width, bmp.height, 0.2f)
+                activeRatioId = "free"
+                binding.outpaintCanvas.lockedRatio = null
+                ratioButtons.forEach { (id, b) -> b.isChecked = (id == "free") }
+                binding.outpaintCanvas.bounds = ExpandBounds(0f, 0f, bmp.width.toFloat(), bmp.height.toFloat())
                 exitResultMode()
                 updateDimensionsAndCta()
             } catch (t: Throwable) {
@@ -273,7 +280,10 @@ class MainActivity : AppCompatActivity() {
         binding.btnCompare.isChecked = false
         binding.outpaintCanvas.showResultMode = false
         binding.outpaintCanvas.originalBitmap = res
-        binding.outpaintCanvas.bounds = OutpaintMath.initialExpandBounds(res.width, res.height, 0.16f)
+        activeRatioId = "free"
+        binding.outpaintCanvas.lockedRatio = null
+        ratioButtons.forEach { (id, b) -> b.isChecked = (id == "free") }
+        binding.outpaintCanvas.bounds = ExpandBounds(0f, 0f, res.width.toFloat(), res.height.toFloat())
         exitResultMode()
         updateDimensionsAndCta()
     }
@@ -368,7 +378,7 @@ class MainActivity : AppCompatActivity() {
         val preset = ModelCatalog.presetById(settings.activePresetId)
         val isCloud = settings.backend == "remote" || settings.backend == "colab"
         val align = if (isCloud) 64 else preset.pipeline.alignMultiple
-        val workSide = if (isCloud) maxOf(settings.maxWorkSide, 1024) else settings.maxWorkSide
+        val workSide = if (isCloud) settings.colabWorkSide.coerceIn(1024, 1536) else settings.maxWorkSide
         val smartCrop = if (isCloud) false else settings.smartCrop
         return OutpaintMath.buildGenerationPlan(
             origW = bmp.width,
@@ -472,8 +482,7 @@ class MainActivity : AppCompatActivity() {
         }
         val plan = currentPlan() ?: return
         if (!binding.outpaintCanvas.bounds.hasExpansion(bmp.width, bmp.height)) {
-            binding.outpaintCanvas.bounds = OutpaintMath.initialExpandBounds(bmp.width, bmp.height, 0.2f)
-            updateDimensionsAndCta()
+            Toast.makeText(this, "Потягни край рамки назовні або обери співвідношення", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -539,6 +548,10 @@ class MainActivity : AppCompatActivity() {
                         binding.etPrompt.alpha = 0.5f
                         binding.btnTune.isEnabled = false
                         binding.btnTune.alpha = 0.5f
+                        ratioButtons.values.forEach { it.isEnabled = false }
+                        binding.ratioScroll.alpha = 0.45f
+                        binding.btnPickPhotoTop.isEnabled = false
+                        binding.btnPickPhotoTop.alpha = 0.45f
                     } else {
                         binding.btnCancelGen.isEnabled = true
                         binding.btnCancelGen.text = getString(R.string.cancel)
@@ -548,6 +561,10 @@ class MainActivity : AppCompatActivity() {
                         binding.etPrompt.alpha = 1.0f
                         binding.btnTune.isEnabled = true
                         binding.btnTune.alpha = 1.0f
+                        ratioButtons.values.forEach { it.isEnabled = true }
+                        binding.ratioScroll.alpha = 1.0f
+                        binding.btnPickPhotoTop.isEnabled = true
+                        binding.btnPickPhotoTop.alpha = 1.0f
                         binding.outpaintCanvas.previewBitmap = null
                         updateDimensionsAndCta()
 
@@ -646,6 +663,8 @@ class MainActivity : AppCompatActivity() {
         val dialog = BottomSheetDialog(this)
         val sb = SheetSettingsBinding.inflate(layoutInflater)
         dialog.setContentView(sb.root)
+        dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+        dialog.behavior.skipCollapsed = true
         ViewCompat.setOnApplyWindowInsetsListener(sb.settingsContent) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val d = resources.displayMetrics.density
@@ -669,9 +688,14 @@ class MainActivity : AppCompatActivity() {
             else -> sb.toggleBackend.check(sb.btnBackendCpu.id)
         }
         sb.remoteSettingsGroup.visibility = if (isCloudGroup) View.VISIBLE else View.GONE
+        sb.colabTuningGroup.visibility = if (isCloudGroup) View.VISIBLE else View.GONE
+        sb.localOnlyGroup.visibility = if (isCloudGroup) View.GONE else View.VISIBLE
         sb.toggleBackend.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (isChecked) {
-                sb.remoteSettingsGroup.visibility = if (checkedId == sb.btnBackendRemote.id) View.VISIBLE else View.GONE
+                val showCloud = (checkedId == sb.btnBackendRemote.id)
+                sb.remoteSettingsGroup.visibility = if (showCloud) View.VISIBLE else View.GONE
+                sb.colabTuningGroup.visibility = if (showCloud) View.VISIBLE else View.GONE
+                sb.localOnlyGroup.visibility = if (showCloud) View.GONE else View.VISIBLE
             }
         }
 
@@ -683,7 +707,8 @@ class MainActivity : AppCompatActivity() {
             val isFlux = sb.toggleRemoteModel.checkedButtonId == sb.btnRemoteFluxFill.id
             sb.colabAutoGroup.visibility = if (isColabMode) View.VISIBLE else View.GONE
             sb.lanManualGroup.visibility = if (isColabMode) View.GONE else View.VISIBLE
-            sb.etColabHfToken.visibility = if (isColabMode && isFlux) View.VISIBLE else View.GONE
+            sb.etColabHfToken.visibility = View.GONE
+            sb.sdxlColabTuningGroup.visibility = if (!isFlux) View.VISIBLE else View.GONE
         }
         fun refreshColabAccountUi() {
             val signed = colabAuth.isSignedIn()
@@ -694,7 +719,17 @@ class MainActivity : AppCompatActivity() {
             }
             sb.btnColabSignIn.text = if (signed) "Вийти" else "Увійти в Google"
             sb.btnColabCheck.isEnabled = signed
+            sb.btnColabRestartKernel.isEnabled = signed && colabSessionStore.load()?.kernelId?.isNotBlank() == true
             sb.btnColabStopGpu.isEnabled = signed
+        }
+        val savedColabSession = colabSessionStore.load()
+        val sleepLeftMin = ColabIdleManager.remainingSleepMinutes(this)
+        sb.tvColabStatus.text = when {
+            savedColabSession != null && sleepLeftMin != null ->
+                "${savedColabSession.accelerator} активна · авто-сон через ~$sleepLeftMin хв"
+            savedColabSession != null ->
+                "${savedColabSession.accelerator} активна (авто-сон вимкнено)"
+            else -> "Безкоштовна T4 GPU (підніметься при старті)"
         }
         sb.toggleRemoteModel.check(
             if (settings.remoteModel == "flux_fill") sb.btnRemoteFluxFill.id else sb.btnRemoteSdxl.id
@@ -707,9 +742,10 @@ class MainActivity : AppCompatActivity() {
         sb.etColabHfToken.setText(settings.colabHfToken)
         sb.btnColabSignIn.setOnClickListener {
             if (colabAuth.isSignedIn()) {
+                ColabIdleManager.cancelAutoSleep(this)
                 colabAuth.signOut()
                 colabSessionStore.clear()
-                sb.tvColabStatus.text = "Безкоштовна T4 GPU"
+                sb.tvColabStatus.text = "Безкоштовна T4 GPU (підніметься при старті)"
                 refreshColabAccountUi()
                 refreshModelPill()
             } else {
@@ -736,9 +772,34 @@ class MainActivity : AppCompatActivity() {
                 refreshColabAccountUi()
             }
         }
+        sb.btnColabRestartKernel.setOnClickListener {
+            val sess = colabSessionStore.load()
+            if (sess == null || sess.kernelId.isBlank()) {
+                sb.tvColabStatus.text = "Немає активного ядра для перезапуску"
+                return@setOnClickListener
+            }
+            sb.tvColabStatus.text = "Перезапуск ядра…"
+            sb.btnColabRestartKernel.isEnabled = false
+            lifecycleScope.launch {
+                val msg = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val tok = colabAuth.getValidAccessToken(colabHttp)
+                        val refreshed = ColabApiClient(colabHttp).listAssignments(tok)
+                            .firstOrNull { it.endpoint == sess.endpoint }
+                        val proxyUrl = refreshed?.proxyUrl ?: sess.proxyUrl
+                        val proxyTok = refreshed?.proxyToken ?: sess.proxyToken
+                        ColabKernelExecutor(colabHttp).restartKernel(proxyUrl, proxyTok, sess.kernelId)
+                        "Ядро перезапущено (кеш диску збережено)"
+                    }.getOrElse { "Помилка: ${it.message}" }
+                }
+                sb.tvColabStatus.text = msg
+                refreshColabAccountUi()
+            }
+        }
         sb.btnColabStopGpu.setOnClickListener {
             sb.tvColabStatus.text = "Зупиняємо GPU…"
             sb.btnColabStopGpu.isEnabled = false
+            ColabIdleManager.cancelAutoSleep(this)
             lifecycleScope.launch {
                 val msg = withContext(Dispatchers.IO) {
                     runCatching {
@@ -791,7 +852,34 @@ class MainActivity : AppCompatActivity() {
         }
         sb.toggleWorkSide.check(sideId)
 
-        sb.sliderSteps.value = settings.stepsOverride.toFloat().coerceIn(0f, 30f)
+        val colabSideId = when (settings.colabWorkSide) {
+            1280 -> sb.btnColabSide1280.id
+            1536 -> sb.btnColabSide1536.id
+            else -> sb.btnColabSide1024.id
+        }
+        sb.toggleColabWorkSide.check(colabSideId)
+
+        val sleepId = when (settings.colabIdleSleepMin) {
+            0 -> sb.btnSleepOff.id
+            5 -> sb.btnSleep5.id
+            20 -> sb.btnSleep20.id
+            else -> sb.btnSleep10.id
+        }
+        sb.toggleColabSleep.check(sleepId)
+
+        sb.sliderColabCfg.value = settings.colabCfgScale.coerceIn(2.0f, 9.0f)
+        sb.tvColabCfgVal.text = String.format(Locale.US, "%.1f", sb.sliderColabCfg.value)
+        sb.sliderColabCfg.addOnChangeListener { _, v, _ ->
+            sb.tvColabCfgVal.text = String.format(Locale.US, "%.1f", v)
+        }
+
+        sb.sliderColabControl.value = settings.colabControlScale.coerceIn(0.40f, 1.00f)
+        sb.tvColabControlVal.text = String.format(Locale.US, "%.2f", sb.sliderColabControl.value)
+        sb.sliderColabControl.addOnChangeListener { _, v, _ ->
+            sb.tvColabControlVal.text = String.format(Locale.US, "%.2f", v)
+        }
+
+        sb.sliderSteps.value = settings.stepsOverride.toFloat().coerceIn(0f, 50f)
         sb.tvStepsVal.text = if (settings.stepsOverride == 0) "Авто" else settings.stepsOverride.toString()
         sb.sliderSteps.addOnChangeListener { _, v, _ ->
             sb.tvStepsVal.text = if (v.toInt() == 0) "Авто" else v.toInt().toString()
@@ -835,6 +923,17 @@ class MainActivity : AppCompatActivity() {
                 sb.btnBackendVulkan.id -> "vulkan0"
                 else -> "cpu"
             }
+            val colabSide = when (sb.toggleColabWorkSide.checkedButtonId) {
+                sb.btnColabSide1280.id -> 1280
+                sb.btnColabSide1536.id -> 1536
+                else -> 1024
+            }
+            val sleepMin = when (sb.toggleColabSleep.checkedButtonId) {
+                sb.btnSleepOff.id -> 0
+                sb.btnSleep5.id -> 5
+                sb.btnSleep20.id -> 20
+                else -> 10
+            }
             settings = settings.copy(
                 backend = chosenBackend,
                 paramsBackend = if (sb.toggleRamMode.checkedButtonId == sb.btnRamCpu.id) "cpu" else "disk",
@@ -852,9 +951,17 @@ class MainActivity : AppCompatActivity() {
                 remoteToken = sb.etRemoteToken.text?.toString()?.trim().orEmpty(),
                 remoteModel = if (sb.toggleRemoteModel.checkedButtonId == sb.btnRemoteFluxFill.id) "flux_fill" else "sdxl_inpaint",
                 colabHfToken = sb.etColabHfToken.text?.toString()?.trim().orEmpty(),
+                colabWorkSide = colabSide,
+                colabCfgScale = sb.sliderColabCfg.value,
+                colabControlScale = sb.sliderColabControl.value,
+                colabIdleSleepMin = sleepMin,
                 seed = sb.etSeed.text?.toString()?.toLongOrNull() ?: -1L
             )
             settingsStore.save(settings)
+            if (colabSessionStore.load() != null && !GenerationBus.state.value.isRunning) {
+                if (sleepMin > 0) ColabIdleManager.scheduleAutoSleep(this, sleepMin)
+                else ColabIdleManager.cancelAutoSleep(this)
+            }
             refreshModelPill()
             updateDimensionsAndCta()
             dialog.dismiss()

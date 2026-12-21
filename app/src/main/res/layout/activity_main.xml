@@ -365,10 +365,12 @@
                 android:id="@+id/ratioScroll"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:clipToPadding="false"
-                android:fadingEdgeLength="18dp"
-                android:paddingStart="14dp"
-                android:paddingEnd="14dp"
+                android:layout_marginStart="14dp"
+                android:layout_marginEnd="14dp"
+                android:background="@color/surface_dock"
+                android:clipToPadding="true"
+                android:fadingEdgeLength="16dp"
+                android:overScrollMode="never"
                 android:requiresFadingEdge="horizontal"
                 android:scrollbars="none">
 
