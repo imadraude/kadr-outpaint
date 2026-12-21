@@ -429,6 +429,7 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
         val script = buildOutpaintScript(configJson)
         val modelLabel = "FLUX.1-Fill GGUF"
         val gpuNameRef = AtomicReference(updatedSession.accelerator.ifBlank { "T4" })
+        val precision = AtomicReference("")
         val completed = AtomicBoolean(false)
         val currentStageRef = AtomicReference("Запуск скрипта на Colab…")
         val inStepsRef = AtomicBoolean(false)
@@ -442,6 +443,9 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
             idleTimeoutMs = 180_000L,
             onStdoutLine = { line ->
                 when {
+                    line.startsWith("KADR_INFO:precision=") -> {
+                        precision.set(line.substringAfter('=').trim().removePrefix("torch."))
+                    }
                     line.startsWith("KADR_STAGE:") -> {
                         val stage = line.removePrefix("KADR_STAGE:").trim()
                         if (stage.isNotEmpty()) {
@@ -505,7 +509,8 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
                         } else {
                             "$modelLabel · ${width}×${height}"
                         }
-                        onProgress("Генерація", detail, done, tot, stepSec)
+                        val mode = precision.get()
+                        onProgress(if (mode.isBlank()) "Генерація" else "Генерація · $mode", detail, done, tot, stepSec)
                     }
                     line.startsWith("KADR_DONE:") -> {
                         completed.set(true)

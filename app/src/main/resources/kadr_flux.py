@@ -66,27 +66,91 @@ def _kadr_heartbeat(stop):
             print(f'KADR_HB:{elapsed}', flush=True)
 
 
+class _MixedPrecisionError(RuntimeError):
+    pass
+
+
+def _t4_linear(self, inputs):
+    import torch
+    from diffusers.quantizers.gguf.utils import dequantize_gguf_tensor
+
+    # Tensor Cores множать FP16, але великі результати не звужуються до FP16.
+    weight = dequantize_gguf_tensor(self.weight).half()
+    x = inputs.half()
+    output = torch.mm(x.reshape(-1, x.size(-1)), weight.t(), out_dtype=torch.float32)
+    if self.bias is not None:
+        output.add_(self.bias)
+    return output.view(*inputs.shape[:-1], output.size(-1))
+
+
+class _T4Attention:
+    def __init__(self, processor):
+        self.processor = processor
+
+    def __call__(self, attn, hidden_states, encoder_hidden_states=None,
+                 attention_mask=None, image_rotary_emb=None):
+        import torch
+        with torch.autocast('cuda', dtype=torch.float16, cache_enabled=False):
+            out = self.processor(attn, hidden_states, encoder_hidden_states,
+                                 attention_mask, image_rotary_emb)
+        return tuple(x.float() for x in out) if isinstance(out, tuple) else out.float()
+
+
+def _configure_t4(pipe, enabled):
+    from types import MethodType
+    from diffusers.quantizers.gguf.utils import GGUFLinear
+    from diffusers.models.transformers.transformer_flux import FluxAttnProcessor
+
+    # Зміни стосуються тільки цього пайплайна. Для повтору достатньо зняти їх.
+    for layer in pipe.transformer.modules():
+        if isinstance(layer, GGUFLinear):
+            if enabled:
+                layer.forward = MethodType(_t4_linear, layer)
+            elif getattr(layer.forward, '__func__', None) is _t4_linear:
+                del layer.forward
+        processor = getattr(layer, 'processor', None)
+        if enabled and type(processor) is FluxAttnProcessor:
+            layer.processor = _T4Attention(processor)
+        elif not enabled and isinstance(processor, _T4Attention):
+            layer.processor = processor.processor
+
+
+def _t4_supported(torch):
+    if torch.cuda.get_device_capability(0) != (7, 5) or 'T4' not in torch.cuda.get_device_name(0):
+        return False
+    # Старі версії PyTorch не мають аргументу out_dtype.
+    try:
+        x = torch.ones((16, 16), device='cuda', dtype=torch.float16)
+        return torch.mm(x, x, out_dtype=torch.float32).dtype == torch.float32
+    except (TypeError, RuntimeError):
+        return False
+
+
 def run_flux(cfg, image, mask):
     import torch
     with _lock:
+        mixed = _t4_supported(torch)
         dtype = torch.bfloat16 if torch.cuda.get_device_capability(0)[0] >= 8 else torch.float16
-        seed = int(cfg.get('seed', -1))
-        seed = resolve_seed(seed)
+        seed = resolve_seed(int(cfg.get('seed', -1)))
         print(f'KADR_INFO:seed={seed}', flush=True)
-        for precision in (dtype, torch.float32):
+        # У змішаному режимі ваги GGUF, VAE та залишкові зв’язки не треба
+        # перезавантажувати для повтору. Обидві спроби використовують той самий пайплайн.
+        for precision, fast in ((torch.float32 if mixed else dtype, mixed), (torch.float32, False)):
+            mode = 'T4 FP16/FP32' if fast else str(precision)
+            print(f'KADR_INFO:precision={mode}', flush=True)
             try:
-                return _generate(cfg, image, mask, precision, seed)
-            except FloatingPointError as error:
-                _state.pop('pipe', None)
-                if precision == torch.float32:
+                return _generate(cfg, image, mask, precision, seed, fast=fast)
+            except (FloatingPointError, _MixedPrecisionError) as error:
+                if not fast and precision == torch.float32:
                     raise
+                if not fast:
+                    _state.pop('pipe', None)
                 _set_stage(f'{error}. Повтор у FP32 з тим самим seed…')
-            # Вийти з except, щоб traceback не тримав попередню модель на GPU.
             gc.collect()
             torch.cuda.empty_cache()
 
 
-def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda'):
+def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda', *, fast=False):
     import numpy as np
     import torch
     from PIL import Image
@@ -189,7 +253,8 @@ def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda'):
         _state['precision'] = _flux_dtype
 
     _pipe = _state['pipe']
-    _step_t = [time.monotonic()]
+    _started = time.monotonic()
+    _step_t = [_started]
     print(f'KADR_STEP:0/{_steps}:0.00', flush=True)
 
     def _on_step(pipe, step_idx, timestep, callback_kwargs):
@@ -212,25 +277,37 @@ def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda'):
     _in_np[_mask_np > 127] = _fill_rgb
     _flux_img = Image.fromarray(_in_np)
     _flux_gs = 25.0 if _kadr_cfg.get('has_custom_prompt') else 18.0
-    pixels = _pipe(
-        output_type="np",
-        prompt=None,
-        prompt_embeds=_pe_cpu.to(_kadr_device, dtype=_flux_dtype),
-        pooled_prompt_embeds=_ppe_cpu.to(_kadr_device, dtype=_flux_dtype),
-        image=_flux_img,
-        mask_image=_mask,
-        height=_h,
-        width=_w,
-        num_inference_steps=_steps,
-        guidance_scale=_flux_gs,
-        generator=_gen,
-        callback_on_step_end=_on_step
-    ).images[0]
+    try:
+        if fast:
+            _configure_t4(_pipe, True)
+        pixels = _pipe(
+            output_type="np",
+            prompt=None,
+            prompt_embeds=_pe_cpu.to(_kadr_device, dtype=_flux_dtype),
+            pooled_prompt_embeds=_ppe_cpu.to(_kadr_device, dtype=_flux_dtype),
+            image=_flux_img,
+            mask_image=_mask,
+            height=_h,
+            width=_w,
+            num_inference_steps=_steps,
+            guidance_scale=_flux_gs,
+            generator=_gen,
+            callback_on_step_end=_on_step
+        ).images[0]
+    except (TypeError, RuntimeError) as error:
+        if not fast or isinstance(error, torch.cuda.OutOfMemoryError):
+            raise
+        raise _MixedPrecisionError(f'Помилка змішаної точності ({type(error).__name__})') from error
+    finally:
+        if fast:
+            _configure_t4(_pipe, False)
 
     if not np.isfinite(pixels).all():
         raise FloatingPointError('NaN або Inf після декодування VAE')
     if pixels.max() < 1 / 255:
         raise FloatingPointError('FLUX повернув чорний кадр')
+    print(f'KADR_INFO:inference={time.monotonic() - _started:.2f}s steps={_steps} seed={seed} '
+          f'mode={"T4 mixed" if fast else _flux_dtype}', flush=True)
     return Image.fromarray((pixels * 255).round().astype(np.uint8))
 
 

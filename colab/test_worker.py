@@ -26,6 +26,8 @@ class WorkerTest(unittest.TestCase):
     def test_retry_once_with_same_seed(self):
         torch = Mock()
         torch.cuda.get_device_capability.return_value = (7, 5)
+        torch.cuda.get_device_name.return_value = 'Tesla T4'
+        torch.mm.side_effect = TypeError('out_dtype')
         generate = Mock(side_effect=[FloatingPointError('NaN'), 'ok'])
         with patch.dict('sys.modules', torch=torch), patch.dict(worker['run_flux'].__globals__, _generate=generate):
             self.assertEqual(worker['run_flux']({'seed': -1}, None, None), 'ok')
@@ -33,6 +35,27 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(first.args[-1], second.args[-1])
         self.assertEqual(first.args[-2], torch.float16)
         self.assertEqual(second.args[-2], torch.float32)
+
+    def test_t4_reuses_fp32_pipeline_and_keeps_seed_on_retry(self):
+        torch = Mock()
+        torch.cuda.get_device_capability.return_value = (7, 5)
+        torch.cuda.get_device_name.return_value = 'Tesla T4'
+        torch.mm.return_value.dtype = torch.float32
+        generate = Mock(side_effect=[FloatingPointError('NaN'), 'ok'])
+        with patch.dict('sys.modules', torch=torch), patch.dict(worker['run_flux'].__globals__, _generate=generate):
+            self.assertEqual(worker['run_flux']({'seed': 123}, None, None), 'ok')
+        self.assertEqual([c.kwargs['fast'] for c in generate.call_args_list], [True, False])
+        for call in generate.call_args_list:
+            self.assertEqual(call.args[-2:], (torch.float32, 123))
+
+    def test_bf16_gpu_skips_t4_path(self):
+        torch = Mock()
+        torch.cuda.get_device_capability.return_value = (8, 0)
+        generate = Mock(return_value='ok')
+        with patch.dict('sys.modules', torch=torch), patch.dict(worker['run_flux'].__globals__, _generate=generate):
+            worker['run_flux']({'seed': 0}, None, None)
+        generate.assert_called_once_with({'seed': 0}, None, None, torch.bfloat16, 0, fast=False)
+        torch.mm.assert_not_called()
 
     def test_cpu_rejected_before_install(self):
         torch = Mock()

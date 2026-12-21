@@ -38,3 +38,12 @@ mask.paste(255, (0, 0, 256, 64))
 cfg = dict(prompt='test', width=256, height=256, steps=2)
 result = worker['_generate'](cfg, image, mask, torch.float32, 42, 'cpu')
 assert result.size == image.size and result.mode == 'RGB'
+
+# Відновлення процесорів після змішаного режиму не повинне змінювати FP32.
+processors = dict(pipe.transformer.attn_processors)
+worker['_configure_t4'](pipe, True)
+assert all(isinstance(p, worker['_T4Attention']) for p in pipe.transformer.attn_processors.values())
+worker['_configure_t4'](pipe, False)
+assert pipe.transformer.attn_processors == processors
+repeated = worker['_generate'](cfg, image, mask, torch.float32, 42, 'cpu')
+assert repeated.tobytes() == result.tobytes()
