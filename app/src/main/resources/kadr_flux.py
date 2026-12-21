@@ -86,7 +86,7 @@ def run_flux(cfg, image, mask):
             torch.cuda.empty_cache()
 
 
-def _generate(_kadr_cfg, image, mask, _flux_dtype, seed):
+def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda'):
     import numpy as np
     import torch
     from PIL import Image
@@ -94,7 +94,6 @@ def _generate(_kadr_cfg, image, mask, _flux_dtype, seed):
     from diffusers import FluxFillPipeline, FluxTransformer2DModel, GGUFQuantizationConfig
 
     token = _kadr_cfg.get('hf_token') or False
-    _kadr_device = 'cuda'
     _prompt = _kadr_cfg['prompt']
     _kadr_flux_prompt_cache = _state.setdefault('prompts', {})
     _kadr_flux_dir = _state.setdefault('files', {})
