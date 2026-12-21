@@ -99,11 +99,12 @@ class ColabIdleStopReceiver : BroadcastReceiver() {
 
     private fun postStoppedNotification(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
-        GenerationNotifications.register(appCtx)
-        val notif = NotificationCompat.Builder(context, CHANNEL_ID)
+        GenerationNotifications.register(context)
+        val notif = NotificationCompat.Builder(context, GenerationNotifications.PROGRESS_CHANNEL)
+            .setSilent(true)
             .setSmallIcon(R.drawable.ic_expand)
             .setContentTitle("Кадр · Colab GPU зупинено")
-            .setContentText("Авто-сон: безкоштовну квоту T4 збережено")
+            .setContentText("Сесію завершено після простою")
             .setOngoing(false)
             .setAutoCancel(true)
             .build()
