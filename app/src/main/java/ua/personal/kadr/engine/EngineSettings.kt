@@ -14,7 +14,7 @@ data class EngineSettings(
     val stepsOverride: Int = 0, // 0 = preset default
     val loraStrength: Float = 1.1f,
     val featherPx: Int = 18,
-    val colorMatch: Boolean = true,
+    val colorMatch: Boolean = false,
     val keepOriginalFullRes: Boolean = true,
     val smartCrop: Boolean = true,
     val previewEnabled: Boolean = false,
@@ -60,6 +60,9 @@ class SettingsStore(context: Context) {
                 editor.putString("backend", "vulkan0")
                 editor.putString("params_backend", "disk")
             }
+            if (version < 8) {
+                editor.putBoolean("color_match", false)
+            }
             editor.remove("remote_model").remove("colab_cfg_scale").remove("colab_control_scale")
             editor.putInt("schema_version", CURRENT_SCHEMA_VERSION)
             editor.apply()
@@ -75,7 +78,7 @@ class SettingsStore(context: Context) {
             stepsOverride = prefs.getInt("steps_override", 0),
             loraStrength = prefs.getFloat("lora_strength", 1.1f),
             featherPx = prefs.getInt("feather_px", 18),
-            colorMatch = prefs.getBoolean("color_match", true),
+            colorMatch = prefs.getBoolean("color_match", false),
             keepOriginalFullRes = prefs.getBoolean("keep_orig_full_res", true),
             smartCrop = prefs.getBoolean("smart_crop", true),
             previewEnabled = prefs.getBoolean("preview_enabled", false),
@@ -122,6 +125,6 @@ class SettingsStore(context: Context) {
     }
 
     companion object {
-        private const val CURRENT_SCHEMA_VERSION = 7
+        private const val CURRENT_SCHEMA_VERSION = 8
     }
 }

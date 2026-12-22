@@ -15,15 +15,28 @@ from pathlib import Path
 REQUIREMENTS = "diffusers==0.36.0 transformers==4.57.3 accelerate==1.12.0 safetensors==0.7.0 bitsandbytes==0.49.0 sentencepiece==0.2.1 gguf==0.17.1 huggingface-hub==0.36.0"
 _state = globals().setdefault('_kadr_flux_v9', {})
 _lock = _state.setdefault('lock', threading.Lock())
-
-
+_WORKER_VER = 10
 
 # Ревізії фіксують ваги й токенізатори, на яких обчислено кеш опису.
 _MODEL_REPO = 'CutePickle/FLUX.1-Fill-dev-nf4'
 _MODEL_REV = 'ca6d0e38687c451b1efa7538a64cd442bb30ebc7'
 _GGUF_REPO = 'YarvixPA/FLUX.1-Fill-dev-GGUF'
 _GGUF_REV = '78b83f1da140a4dcd6466580516544e1f6effe3e'
-_GGUF_FILE = 'flux1-fill-dev-Q4_K_S.gguf'
+_GGUF_FILE = 'flux1-fill-dev-Q5_K_S.gguf'
+_GGUF_FALLBACK_FILE = 'flux1-fill-dev-Q4_K_S.gguf'
+_GGUF_SIZES = {
+    _GGUF_FILE: 8289166400,
+    _GGUF_FALLBACK_FILE: 6809920800,
+}
+_CAPTION_REPO = 'John6666/llama-joycaption-beta-one-hf-llava-nf4'
+_CAPTION_REV = 'ae2f01e137d62154dfa7192cc21d1c618023a2a2'
+_CAPTION_BYTES = 5961526512
+_CAPTION_FILES = (
+    'chat_template.json', 'config.json', 'generation_config.json',
+    'model-00001-of-00002.safetensors', 'model-00002-of-00002.safetensors',
+    'model.safetensors.index.json', 'preprocessor_config.json', 'processor_config.json',
+    'special_tokens_map.json', 'tokenizer.json', 'tokenizer_config.json',
+)
 _PIPE_FILES = (
     'model_index.json', 'scheduler/scheduler_config.json', 'transformer/config.json',
     'vae/config.json', 'vae/diffusion_pytorch_model.safetensors',
@@ -38,6 +51,12 @@ _TEXT_FILES = (
 )
 _TEXT_SHAPES = ((1, 256, 4096), (1, 768))
 _PROMPT_BYTES = 32 + 2 * (256 * 4096 + 768)
+_FALLBACK_PROMPT = (
+    'Seamlessly extend this single photograph with natural matching background, wall, ceiling, '
+    'floor, sky or open environment, matching lighting, colors, grain and perspective. '
+    'No borders, no frames, no duplicate subjects.'
+)
+_GUIDANCE_SCALE = 28.0
 
 
 def _deps_ready():
@@ -154,80 +173,278 @@ def _write_prompt(path, tensors):
         return False
 
 
+def _detect_expand_sides(mask_np):
+    import numpy as np
+    h, w = mask_np.shape
+    ys, xs = np.where(mask_np <= 127)
+    if len(ys) == 0:
+        return ['top', 'bottom', 'left', 'right'], (0, 0, w, h)
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    sides = []
+    if y0 > 0:
+        sides.append('top')
+    if y1 < h:
+        sides.append('bottom')
+    if x0 > 0:
+        sides.append('left')
+    if x1 < w:
+        sides.append('right')
+    return sides, (x0, y0, x1, y1)
+
+
+def _caption_instruction(sides):
+    where = ', '.join(sides) if sides else 'around the edges'
+    return (
+        f'This photograph will be outpainted (expanded) on the {where} edge(s). '
+        'In 1 to 2 concise sentences, describe only the natural background, setting, lighting, '
+        'colors, and architectural or environmental elements that should seamlessly continue into '
+        f'the expanded {where} area (for example wall, ceiling, floor, furniture, sky, or room lighting). '
+        'Match the exact color temperature, focus, and camera perspective. '
+        'Do NOT describe adding duplicate people, faces, extra bodies, text, frames, borders, or collage panels.'
+    )
+
+
+def _trim_caption(text, limit=480):
+    cleaned = ' '.join((text or '').split()).strip(' "\'')
+    if not cleaned:
+        return ''
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned.rfind(' ', 0, limit)
+    return (cleaned[:cut] if cut > 0 else cleaned[:limit]).rstrip(' ,;')
+
+
+def _fix_joycaption_out_proj(model, dtype):
+    import torch
+    attention = getattr(getattr(getattr(model, 'vision_tower', None), 'vision_model', None), 'head', None)
+    attention = getattr(attention, 'attention', None)
+    old_out = getattr(attention, 'out_proj', None)
+    if old_out is None or old_out.__class__.__name__ != 'Linear4bit':
+        return
+    # JoyCaption NF4 квантує out_proj у SigLIP, який MultiheadAttention читає напряму.
+    # Розпаковуємо реальні навчені ваги замість перестворення випадкового Linear.
+    import bitsandbytes.functional as bnb_F
+    with torch.no_grad():
+        weight = bnb_F.dequantize_4bit(old_out.weight.data, old_out.weight.quant_state).to(dtype=dtype)
+        new_out = torch.nn.Linear(
+            old_out.in_features, old_out.out_features,
+            bias=old_out.bias is not None, device=weight.device, dtype=dtype
+        )
+        new_out.weight.copy_(weight)
+        if old_out.bias is not None:
+            new_out.bias.copy_(old_out.bias.data.to(dtype=dtype))
+        attention.out_proj = new_out
+
+
+def _run_joycaption(directory, crop_img, sides, device):
+    import torch
+    from transformers import AutoProcessor, LlavaForConditionalGeneration
+
+    processor = None
+    model = None
+    inputs = None
+    generate_ids = None
+    try:
+        processor = AutoProcessor.from_pretrained(directory, local_files_only=True)
+        device_map = {'': 0} if device == 'cuda' else None
+        model = LlavaForConditionalGeneration.from_pretrained(
+            directory, torch_dtype=torch.bfloat16, device_map=device_map,
+            low_cpu_mem_usage=True, local_files_only=True
+        )
+        if device != 'cuda':
+            model.to(device)
+        model.eval()
+        _fix_joycaption_out_proj(model, torch.bfloat16)
+
+        convo = [
+            {'role': 'system', 'content': 'You are a helpful image captioner.'},
+            {'role': 'user', 'content': _caption_instruction(sides)},
+        ]
+        # chat_template.json JoyCaption очікує рядок у content, а не список частин.
+        convo_string = processor.apply_chat_template(convo, tokenize=False, add_generation_prompt=True)
+        inputs = processor(text=[convo_string], images=[crop_img], return_tensors='pt').to(device)
+        if 'pixel_values' in inputs:
+            inputs['pixel_values'] = inputs['pixel_values'].to(torch.bfloat16)
+        with torch.inference_mode():
+            generate_ids = model.generate(
+                **inputs,
+                max_new_tokens=96,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                suppress_tokens=None,
+                use_cache=True,
+            )
+        trimmed = generate_ids[0, inputs['input_ids'].shape[1]:]
+        caption = processor.tokenizer.decode(
+            trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
+        )
+        return _trim_caption(caption)
+    finally:
+        del generate_ids, inputs, model, processor
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 def _encode_prompt(factory, directory, prompt, device):
     import torch
     encoder = factory.from_pretrained(
         directory, transformer=None, vae=None, torch_dtype=torch.bfloat16, local_files_only=True
     )
-    encoder.text_encoder.to(device)
-    if not getattr(encoder.text_encoder_2, 'is_loaded_in_4bit', False):
-        encoder.text_encoder_2.to(device)
-    with torch.no_grad():
-        text, pooled, _ = encoder.encode_prompt(
-            prompt=prompt, prompt_2=prompt, device=device, max_sequence_length=256
-        )
-    return text.detach().cpu(), pooled.detach().cpu()
+    try:
+        encoder.text_encoder.to(device)
+        if not getattr(encoder.text_encoder_2, 'is_loaded_in_4bit', False):
+            encoder.text_encoder_2.to(device)
+        with torch.no_grad():
+            text, pooled, _ = encoder.encode_prompt(
+                prompt=prompt, prompt_2=prompt, device=device, max_sequence_length=256
+            )
+        return text.detach().cpu(), pooled.detach().cpu()
+    finally:
+        del encoder
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
-def _prepare_pipeline(cfg, dtype, device):
+def _free_pipeline(torch):
+    if _state.pop('pipe', None) is not None:
+        _state.pop('gguf_file', None)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def _ensure_worker_version(torch):
+    if _state.get('ver') != _WORKER_VER:
+        _free_pipeline(torch)
+        _state.pop('auto_prompts', None)
+        _state['ver'] = _WORKER_VER
+
+
+def _auto_prompt_key(crop_img, sides):
+    header = f'{crop_img.size}:{",".join(sides)}:'.encode()
+    return hashlib.sha256(header + crop_img.tobytes()).hexdigest()
+
+
+def _prepare_pipeline(cfg, dtype, device, *, crop_img=None, sides=(), gguf_file=_GGUF_FILE):
     import torch
-    prompt = cfg['prompt']
+    _ensure_worker_version(torch)
+    use_auto = bool(cfg.get('auto_caption')) and not cfg.get('has_custom_prompt')
+    auto_prompts = _state.setdefault('auto_prompts', {})
     prompts = _state.setdefault('prompts', {})
-    path = _prompt_path(cfg['_cache_dir'], prompt) if cfg.get('_cache_dir') else None
-    source = 'memory'
-    if prompt not in prompts and path is not None:
-        tensors = _read_prompt(path)
-        if tensors is not None:
-            source = 'disk'
-            _remember_prompt(prompts, prompt, tensors)
 
-    need_text = prompt not in prompts
-    if not need_text and path is not None:
-        if source == 'disk' or path.is_file() or _write_prompt(path, prompts[prompt]):
-            print('KADR_PROMPT:ready', flush=True)
-    if not need_text and _state.get('precision') == dtype and 'pipe' in _state:
-        print(f'KADR_INFO:prompt={source} pipeline=memory', flush=True)
-        return _state['pipe'], prompts[prompt]
+    auto_key = None
+    prompt = cfg.get('prompt') or _FALLBACK_PROMPT
+    source = 'memory'
+    path = None
+    tensors = None
+    need_caption = False
+
+    if use_auto and crop_img is not None:
+        auto_key = _auto_prompt_key(crop_img, sides)
+        cached = auto_prompts.get(auto_key)
+        if cached is not None:
+            prompt, tensors = cached
+            source = 'auto-memory'
+        else:
+            need_caption = True
+    else:
+        path = _prompt_path(cfg['_cache_dir'], prompt) if cfg.get('_cache_dir') else None
+        if prompt in prompts:
+            tensors = prompts[prompt]
+        elif path is not None:
+            tensors = _read_prompt(path)
+            if tensors is not None:
+                source = 'disk'
+                _remember_prompt(prompts, prompt, tensors)
+        if tensors is not None and path is not None:
+            if source == 'disk' or path.is_file() or _write_prompt(path, tensors):
+                print('KADR_PROMPT:ready', flush=True)
+
+    need_text = tensors is None
+    if not need_caption and not need_text and _state.get('precision') == dtype and _state.get('gguf_file') == gguf_file and 'pipe' in _state:
+        print(f'KADR_INFO:prompt={source} gguf={gguf_file} pipeline=memory', flush=True)
+        return _state['pipe'], tensors
 
     from huggingface_hub import hf_hub_download
 
     token = cfg.get('hf_token') or False
     parts = _TEXT_FILES + _PIPE_FILES if need_text else _PIPE_FILES
+    gguf_bytes = _GGUF_SIZES.get(gguf_file, 8289166400)
+    total_bytes = gguf_bytes + 167669906 + (6579705740 if need_text else 0) + (_CAPTION_BYTES if need_caption else 0)
+    repos = (_MODEL_REPO, _GGUF_REPO) + ((_CAPTION_REPO,) if need_caption else ())
+    stage_label = (
+        'Завантаження JoyCaption і FLUX…' if need_caption
+        else ('Завантаження FLUX і кодерів…' if need_text else f'Завантаження FLUX ({gguf_file})…')
+    )
     started = time.monotonic()
-    _set_stage('Завантаження FLUX і кодерів…' if need_text else 'Завантаження FLUX без кодерів…',
-               (_MODEL_REPO, _GGUF_REPO), (6977590706 + (6579705740 if need_text else 0)) // (1024 * 1024))
-    # Один потік завантажує GGUF. Інші одразу беруть найбільші частини T5.
+    _set_stage(stage_label, repos, total_bytes // (1024 * 1024))
     pool = ThreadPoolExecutor(max_workers=3)
     try:
-        gguf = pool.submit(hf_hub_download, _GGUF_REPO, filename=_GGUF_FILE, revision=_GGUF_REV, token=token)
-        files = [pool.submit(hf_hub_download, _MODEL_REPO, filename=name, revision=_MODEL_REV, token=token)
-                 for name in parts]
-        # Імпорт diffusers та кодування опису перекриваються із завантаженням GGUF.
+        gguf = pool.submit(hf_hub_download, _GGUF_REPO, filename=gguf_file, revision=_GGUF_REV, token=token)
+        cap_jobs = [
+            pool.submit(hf_hub_download, _CAPTION_REPO, filename=name, revision=_CAPTION_REV, token=token)
+            for name in _CAPTION_FILES
+        ] if need_caption else []
+        files = [
+            pool.submit(hf_hub_download, _MODEL_REPO, filename=name, revision=_MODEL_REV, token=token)
+            for name in parts
+        ]
+        # Імпорт diffusers та інференс VLM/кодерів перекриваються із завантаженням GGUF.
         from diffusers import FluxFillPipeline, FluxTransformer2DModel, GGUFQuantizationConfig
+
+        # Вивільняємо попередній пайплайн до завантаження JoyCaption або T5, щоб не впасти по RAM/VRAM.
+        if need_caption or need_text:
+            _free_pipeline(torch)
+
+        if need_caption:
+            try:
+                cap_paths = [job.result() for job in cap_jobs]
+                cap_dir = os.path.dirname(cap_paths[_CAPTION_FILES.index('config.json')])
+                _set_stage('Аналіз фото (JoyCaption)…')
+                cap_start = time.monotonic()
+                caption = _run_joycaption(cap_dir, crop_img, sides, device)
+                if caption:
+                    prompt = f'Seamlessly extend this single photograph. {caption}'
+                    source = 'joycaption'
+                    print(f'KADR_INFO:caption=joycaption({len(caption)} chars) sides={",".join(sides)} '
+                          f'time={time.monotonic() - cap_start:.2f}s', flush=True)
+                else:
+                    prompt = _FALLBACK_PROMPT
+                    source = 'fallback-empty'
+                    print('KADR_INFO:caption=fallback-empty', flush=True)
+            except Exception as error:
+                prompt = _FALLBACK_PROMPT
+                source = 'fallback-error'
+                print(f'KADR_INFO:caption=fallback({type(error).__name__})', flush=True)
+
         paths = [job.result() for job in files]
         directory = os.path.dirname(paths[parts.index('model_index.json')])
-        if _state.pop('pipe', None) is not None:
-            gc.collect()
-            torch.cuda.empty_cache()
         if need_text:
             _set_stage('Кодування опису (T5 і CLIP)…')
             encode_start = time.monotonic()
             tensors = _encode_prompt(FluxFillPipeline, directory, prompt, device)
-            _remember_prompt(prompts, prompt, tensors)
-            source = 'encoded'
-            if path is not None and _write_prompt(path, tensors):
-                print('KADR_PROMPT:written', flush=True)
-            gc.collect()
-            torch.cuda.empty_cache()
+            if auto_key is not None:
+                _remember_prompt(auto_prompts, auto_key, (prompt, tensors))
+            else:
+                _remember_prompt(prompts, prompt, tensors)
+                source = 'encoded'
+                if path is not None and _write_prompt(path, tensors):
+                    print('KADR_PROMPT:written', flush=True)
             print(f'KADR_INFO:encode={time.monotonic() - encode_start:.2f}s', flush=True)
             if not gguf.done():
-                _set_stage('Завантаження FLUX GGUF…', (_GGUF_REPO,), 6809920800 // (1024 * 1024))
+                _set_stage('Завантаження FLUX GGUF…', (_GGUF_REPO,), gguf_bytes // (1024 * 1024))
         gguf_path = gguf.result()
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
     load_start = time.monotonic()
-    _set_stage('Завантаження FLUX.1-Fill у GPU…')
+    short_q = 'Q5_K_S' if 'Q5_K_S' in gguf_file else 'Q4_K_S'
+    _set_stage(f'Завантаження FLUX.1-Fill {short_q} у GPU…')
+    _free_pipeline(torch)
     with open(os.path.join(directory, 'transformer', 'config.json')) as f:
         config = json.load(f)
     config.pop('quantization_config', None)
@@ -247,10 +464,10 @@ def _prepare_pipeline(cfg, dtype, device):
         pipe.enable_vae_slicing()
     if hasattr(pipe, 'enable_vae_tiling'):
         pipe.enable_vae_tiling()
-    _state.update(pipe=pipe, precision=dtype)
-    print(f'KADR_INFO:prompt={source} files_and_encode={load_start - started:.2f}s '
+    _state.update(pipe=pipe, precision=dtype, gguf_file=gguf_file)
+    print(f'KADR_INFO:prompt={source} gguf={short_q} files_and_encode={load_start - started:.2f}s '
           f'load={time.monotonic() - load_start:.2f}s', flush=True)
-    return pipe, prompts[prompt]
+    return pipe, tensors
 
 
 def _remember_prompt(prompts, prompt, tensors):
@@ -337,7 +554,7 @@ def run_flux(cfg, image, mask):
                 if not fast and precision == torch.float32:
                     raise
                 if not fast:
-                    _state.pop('pipe', None)
+                    _free_pipeline(torch)
                 _set_stage(f'{error}. Повтор у FP32 з тим самим seed…')
             gc.collect()
             torch.cuda.empty_cache()
@@ -353,63 +570,77 @@ def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda', *,
     _steps = int(_kadr_cfg['steps'])
     _img = image.convert('RGB').resize((_w, _h), Image.Resampling.LANCZOS)
     _mask = mask.convert('L').resize((_w, _h), Image.Resampling.NEAREST)
+    _mask_np = np.array(_mask)
+    _sides, (_x0, _y0, _x1, _y1) = _detect_expand_sides(_mask_np)
+    _crop_img = _img.crop((_x0, _y0, _x1, _y1)) if (_x1 > _x0 and _y1 > _y0) else _img
     _gen = torch.Generator(device=_kadr_device).manual_seed(seed)
 
-    _pipe, (_pe_cpu, _ppe_cpu) = _prepare_pipeline(_kadr_cfg, _flux_dtype, _kadr_device)
-    _started = time.monotonic()
-    _step_t = [_started]
-    print(f'KADR_STEP:0/{_steps}:0.00', flush=True)
+    _gguf_choices = (
+        (_GGUF_FALLBACK_FILE,)
+        if _state.get('gguf_file') == _GGUF_FALLBACK_FILE and 'pipe' in _state
+        else (_GGUF_FILE, _GGUF_FALLBACK_FILE)
+    )
+    _last_oom = None
+    for _gguf_file in _gguf_choices:
+        try:
+            _pipe, (_pe_cpu, _ppe_cpu) = _prepare_pipeline(
+                _kadr_cfg, _flux_dtype, _kadr_device,
+                crop_img=_crop_img, sides=_sides, gguf_file=_gguf_file
+            )
+            _started = time.monotonic()
+            _step_t = [_started]
+            print(f'KADR_STEP:0/{_steps}:0.00', flush=True)
 
-    def _on_step(pipe, step_idx, timestep, callback_kwargs):
-        if not torch.isfinite(callback_kwargs['latents']).all().item():
-            raise FloatingPointError(f'NaN або Inf на кроці {step_idx + 1}')
-        _now = time.monotonic()
-        _dt = _now - _step_t[0]
-        _step_t[0] = _now
-        print(f'KADR_STEP:{step_idx + 1}/{_steps}:{_dt:.2f}', flush=True)
-        return callback_kwargs
+            def _on_step(pipe, step_idx, timestep, callback_kwargs):
+                if not torch.isfinite(callback_kwargs['latents']).all().item():
+                    raise FloatingPointError(f'NaN або Inf на кроці {step_idx + 1}')
+                _now = time.monotonic()
+                _dt = _now - _step_t[0]
+                _step_t[0] = _now
+                print(f'KADR_STEP:{step_idx + 1}/{_steps}:{_dt:.2f}', flush=True)
+                return callback_kwargs
 
-    _in_np = np.array(_img).copy()
-    _mask_np = np.array(_mask)
-    _unmasked = _in_np[_mask_np <= 127]
-    if len(_unmasked) > 0:
-        _fill_rgb = np.median(_unmasked.reshape(-1, 3), axis=0).astype(np.uint8)
+            try:
+                if fast:
+                    _configure_t4(_pipe, True)
+                pixels = _pipe(
+                    output_type="np",
+                    prompt=None,
+                    prompt_embeds=_pe_cpu.to(_kadr_device, dtype=_flux_dtype),
+                    pooled_prompt_embeds=_ppe_cpu.to(_kadr_device, dtype=_flux_dtype),
+                    image=_img,
+                    mask_image=_mask,
+                    height=_h,
+                    width=_w,
+                    num_inference_steps=_steps,
+                    guidance_scale=_GUIDANCE_SCALE,
+                    generator=_gen,
+                    callback_on_step_end=_on_step
+                ).images[0]
+            except (TypeError, RuntimeError) as error:
+                if not fast or isinstance(error, torch.cuda.OutOfMemoryError):
+                    raise
+                raise _MixedPrecisionError(f'Помилка змішаної точності ({type(error).__name__})') from error
+            finally:
+                if fast:
+                    _configure_t4(_pipe, False)
+            break
+        except torch.cuda.OutOfMemoryError as error:
+            _last_oom = error
+            _free_pipeline(torch)
+            if _gguf_file == _GGUF_FALLBACK_FILE:
+                raise
+            _set_stage('Бракує VRAM для Q5_K_S — повтор із Q4_K_S…')
+            _gen = torch.Generator(device=_kadr_device).manual_seed(seed)
     else:
-        _fill_rgb = np.array([128, 128, 128], dtype=np.uint8)
-    _in_np[_mask_np > 127] = _fill_rgb
-    _flux_img = Image.fromarray(_in_np)
-    _flux_gs = 25.0 if _kadr_cfg.get('has_custom_prompt') else 18.0
-    try:
-        if fast:
-            _configure_t4(_pipe, True)
-        pixels = _pipe(
-            output_type="np",
-            prompt=None,
-            prompt_embeds=_pe_cpu.to(_kadr_device, dtype=_flux_dtype),
-            pooled_prompt_embeds=_ppe_cpu.to(_kadr_device, dtype=_flux_dtype),
-            image=_flux_img,
-            mask_image=_mask,
-            height=_h,
-            width=_w,
-            num_inference_steps=_steps,
-            guidance_scale=_flux_gs,
-            generator=_gen,
-            callback_on_step_end=_on_step
-        ).images[0]
-    except (TypeError, RuntimeError) as error:
-        if not fast or isinstance(error, torch.cuda.OutOfMemoryError):
-            raise
-        raise _MixedPrecisionError(f'Помилка змішаної точності ({type(error).__name__})') from error
-    finally:
-        if fast:
-            _configure_t4(_pipe, False)
+        raise _last_oom
 
     if not np.isfinite(pixels).all():
         raise FloatingPointError('NaN або Inf після декодування VAE')
     if pixels.max() < 1 / 255:
         raise FloatingPointError('FLUX повернув чорний кадр')
     print(f'KADR_INFO:inference={time.monotonic() - _started:.2f}s steps={_steps} seed={seed} '
-          f'mode={"T4 mixed" if fast else _flux_dtype}', flush=True)
+          f'gguf={_gguf_file} gs={_GUIDANCE_SCALE} mode={"T4 mixed" if fast else _flux_dtype}', flush=True)
     return Image.fromarray((pixels * 255).round().astype(np.uint8))
 
 

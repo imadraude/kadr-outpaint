@@ -392,7 +392,7 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
     }
 
     internal suspend fun runOutpaint(
-        cache: ColabPromptCache,
+        cache: ColabPromptCache?,
         cacheScope: CoroutineScope,
         session: ColabSessionState,
         sessionStore: ColabSessionStore,
@@ -405,12 +405,13 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
         seed: Long,
         hfToken: String,
         hasCustomPrompt: Boolean = false,
+        autoCaption: Boolean = false,
         onProgress: (stage: String, detail: String, completed: Int, total: Int, stepSeconds: Float) -> Unit,
         onCancelHandle: (() -> Unit) -> Unit
     ): Pair<Bitmap, String> {
         onProgress("Підключення ядра й передавання фото…", "${width}×${height}", 0, 0, 0f)
         val sessionId = session.sessionId.ifBlank { UUID.randomUUID().toString() }
-        val hasCache = AtomicBoolean(cache.onServer(sessionId))
+        val hasCache = AtomicBoolean(cache?.onServer(sessionId) == true)
         val updatedSession = coroutineScope {
             val kernel = async(Dispatchers.IO) {
                 val id = ensureKernel(session.proxyUrl, session.proxyToken, session.kernelId)
@@ -423,7 +424,7 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
                 val mask = maskGray?.takeIf { it.size == width * height } ?: ByteArray(width * height) { -1 }
                 uploadFile(session.proxyUrl, session.proxyToken, "content/kadr_mask.png", grayMaskToPng(mask, width, height))
             }
-            if (!hasCache.get()) launch(Dispatchers.IO) {
+            if (cache != null && !hasCache.get()) launch(Dispatchers.IO) {
                 try {
                     val data = cache.read() ?: return@launch
                     uploadFile(session.proxyUrl, session.proxyToken, cache.remotePath, data)
@@ -444,6 +445,7 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
             put("seed", seed)
             put("hf_token", hfToken.trim())
             put("has_custom_prompt", hasCustomPrompt)
+            put("auto_caption", autoCaption)
         }.toString()
 
         val script = buildOutpaintScript(configJson)
@@ -464,15 +466,18 @@ class ColabKernelExecutor(private val http: OkHttpClient) {
             onStdoutLine = { line ->
                 when {
                     line == "KADR_PROMPT:ready" || line == "KADR_PROMPT:written" -> {
-                        cache.markOnServer(sessionId)
-                        // Завантаження кешу відбувається під час генерації, поза потоком WebSocket.
-                        if (line == "KADR_PROMPT:written" || !hasCache.get()) {
-                            cacheScope.launch(Dispatchers.IO) {
-                                try {
-                                    cache.save(downloadFile(session.proxyUrl, session.proxyToken, cache.remotePath))
-                                    appendLog("Кеш опису збережено на пристрої")
-                                } catch (e: Exception) {
-                                    appendLog("Не вдалося зберегти кеш опису (${e.javaClass.simpleName})")
+                        val activeCache = cache
+                        if (activeCache != null) {
+                            activeCache.markOnServer(sessionId)
+                            // Завантаження кешу відбувається під час генерації, поза потоком WebSocket.
+                            if (line == "KADR_PROMPT:written" || !hasCache.get()) {
+                                cacheScope.launch(Dispatchers.IO) {
+                                    try {
+                                        activeCache.save(downloadFile(session.proxyUrl, session.proxyToken, activeCache.remotePath))
+                                        appendLog("Кеш опису збережено на пристрої")
+                                    } catch (e: Exception) {
+                                        appendLog("Не вдалося зберегти кеш опису (${e.javaClass.simpleName})")
+                                    }
                                 }
                             }
                         }

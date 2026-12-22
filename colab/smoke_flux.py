@@ -90,6 +90,8 @@ def exercise(directory):
             gguf_started.set()
             # За послідовного завантаження цей тест завершиться помилкою.
             assert encoded.wait(30)
+        elif repo == worker['_CAPTION_REPO']:
+            assert revision == worker['_CAPTION_REV']
         else:
             assert repo == worker['_MODEL_REPO'] and revision == worker['_MODEL_REV']
         return str(directory / filename)
@@ -135,7 +137,33 @@ def exercise(directory):
         assert generate() == original
         assert set(requests) == base | set(worker['_TEXT_FILES'])
         assert worker['_read_prompt'](worker['_prompt_path'](directory, prompt)) is not None
-        print('FLUX: перший запуск, гарячий кеш, нове ядро і відновлення дали однакові пікселі.')
+
+        # Авто-опис JoyCaption: не викликає кеш статичного опису і перевикористовується при повторі.
+        state.clear()
+        requests.clear()
+        cap_calls = []
+        encoded_prompts = []
+
+        def fake_caption(cap_dir, crop_img, sides, device):
+            cap_calls.append((sides, crop_img.size))
+            return 'Purple LED-lit bedroom wall and angled ceiling.'
+
+        def fake_encode(factory, d, text, dev):
+            encoded_prompts.append(text)
+            return embeddings
+
+        auto_cfg = dict(prompt=worker['_FALLBACK_PROMPT'], width=256, height=256, steps=2,
+                        _cache_dir=directory, auto_caption=True, has_custom_prompt=False)
+        with patch.dict(worker['_generate'].__globals__, _run_joycaption=fake_caption, _encode_prompt=fake_encode):
+            worker['_generate'](auto_cfg, image, mask, torch.float32, 42, 'cpu')
+            assert cap_calls == [(['top'], (256, 192))]
+            assert encoded_prompts == ['Seamlessly extend this single photograph. Purple LED-lit bedroom wall and angled ceiling.']
+            assert set(worker['_CAPTION_FILES']).issubset(set(requests))
+            requests.clear()
+            worker['_generate'](auto_cfg, image, mask, torch.float32, 43, 'cpu')
+            assert len(cap_calls) == 1 and len(encoded_prompts) == 1 and not requests
+
+        print('FLUX: перший запуск, гарячий кеш, нове ядро, відновлення і авто-опис перевірено.')
 
 
 with tempfile.TemporaryDirectory() as tmp:

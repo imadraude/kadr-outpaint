@@ -199,7 +199,8 @@ object OutpaintImageProcessor {
         plan: GenerationPlan,
         featherPxWork: Int,
         colorMatch: Boolean,
-        keepOriginalFullRes: Boolean
+        keepOriginalFullRes: Boolean,
+        maskOverlapPxWork: Int = 0
     ): Bitmap {
         if (!plan.isCropped) {
             return compositeFullCanvas(
@@ -208,7 +209,8 @@ object OutpaintImageProcessor {
                 plan = plan,
                 featherPxWork = featherPxWork,
                 colorMatch = colorMatch,
-                keepOriginalFullRes = keepOriginalFullRes
+                keepOriginalFullRes = keepOriginalFullRes,
+                maskOverlapPxWork = maskOverlapPxWork
             )
         }
 
@@ -271,7 +273,8 @@ object OutpaintImageProcessor {
             plan = cropPlan,
             featherPxWork = featherPxWork,
             colorMatch = colorMatch,
-            keepOriginalFullRes = true
+            keepOriginalFullRes = true,
+            maskOverlapPxWork = maskOverlapPxWork
         )
         if (origCropBmp !== original) origCropBmp.recycle()
 
@@ -300,7 +303,8 @@ object OutpaintImageProcessor {
         plan: GenerationPlan,
         featherPxWork: Int,
         colorMatch: Boolean,
-        keepOriginalFullRes: Boolean
+        keepOriginalFullRes: Boolean,
+        maskOverlapPxWork: Int = 0
     ): Bitmap {
         val outW: Int
         val outH: Int
@@ -355,168 +359,200 @@ object OutpaintImageProcessor {
         val hasBotPad = (iy + ih) < outH
         val inset = if (colorMatch) (2f * scaleFactor).roundToInt().coerceIn(0, min(iw, ih) / 16) else 0
 
-        if (colorMatch) {
-            val ring = max(4, (6f * scaleFactor).roundToInt()).coerceAtMost(min(iw, ih) / 8)
-            val blurR = max(16, (28f * scaleFactor).roundToInt())
-            val maxShift = 40f
+        if (colorMatch && (hasLeftPad || hasRightPad || hasTopPad || hasBotPad)) {
+            val maxShift = 16f
+            val outlierThreshold = 40
+            val trimRadius = 12
+            val overlapScaled = (maskOverlapPxWork.coerceAtLeast(0) * scaleFactor).roundToInt()
+            val safetyMargin = if (overlapScaled > 0) max(2, (4f * scaleFactor).roundToInt()) else 0
+            val sampleBand = max(4, (8f * scaleFactor).roundToInt())
 
-            fun smooth1d(src: FloatArray, len: Int, radius: Int): FloatArray {
-                val out = FloatArray(len * 3)
-                val prefix = FloatArray((len + 1) * 3)
-                for (i in 0 until len) {
-                    val pi = i * 3
-                    val ni = (i + 1) * 3
-                    prefix[ni] = prefix[pi] + src[pi]
-                    prefix[ni + 1] = prefix[pi + 1] + src[pi + 1]
-                    prefix[ni + 2] = prefix[pi + 2] + src[pi + 2]
+            val xPadStart = if (hasLeftPad) (overlapScaled + safetyMargin).coerceAtMost(iw / 3) else 0
+            val xPadEnd = if (hasRightPad) (iw - (overlapScaled + safetyMargin).coerceAtMost(iw / 3)).coerceAtLeast(xPadStart) else iw
+            val sampleX0 = if (xPadStart < xPadEnd) xPadStart else 0
+            val sampleX1 = if (xPadStart < xPadEnd) xPadEnd else iw
+
+            val yPadStart = if (hasTopPad) (overlapScaled + safetyMargin).coerceAtMost(ih / 3) else 0
+            val yPadEnd = if (hasBotPad) (ih - (overlapScaled + safetyMargin).coerceAtMost(ih / 3)).coerceAtLeast(yPadStart) else ih
+            val sampleY0 = if (yPadStart < yPadEnd) yPadStart else 0
+            val sampleY1 = if (yPadStart < yPadEnd) yPadEnd else ih
+
+            val histR = IntArray(511)
+            val histG = IntArray(511)
+            val histB = IntArray(511)
+
+            fun histogramTrimmedMean(hist: IntArray, count: Int): Float {
+                var acc = 0
+                val mid = count / 2
+                var median = 0
+                for (i in hist.indices) {
+                    acc += hist[i]
+                    if (acc > mid) {
+                        median = i - 255
+                        break
+                    }
                 }
-                for (i in 0 until len) {
-                    val a = max(0, i - radius)
-                    val b = min(len - 1, i + radius)
-                    val cnt = (b - a + 1).toFloat()
-                    val oi = i * 3
-                    val bi = (b + 1) * 3
-                    val ai = a * 3
-                    out[oi] = ((prefix[bi] - prefix[ai]) / cnt).coerceIn(-maxShift, maxShift)
-                    out[oi + 1] = ((prefix[bi + 1] - prefix[ai + 1]) / cnt).coerceIn(-maxShift, maxShift)
-                    out[oi + 2] = ((prefix[bi + 2] - prefix[ai + 2]) / cnt).coerceIn(-maxShift, maxShift)
+                val lo = (median - trimRadius + 255).coerceIn(0, 510)
+                val hi = (median + trimRadius + 255).coerceIn(0, 510)
+                var sum = 0L
+                var cnt = 0
+                for (i in lo..hi) {
+                    val c = hist[i]
+                    if (c > 0) {
+                        sum += c.toLong() * (i - 255)
+                        cnt += c
+                    }
                 }
-                return out
+                val mean = if (cnt > 0) sum.toFloat() / cnt.toFloat() else median.toFloat()
+                return mean.coerceIn(-maxShift, maxShift)
             }
 
-            // Accumulate float adjustments only in touched regions so overlapping corners stay smooth
-            val adjR = FloatArray(outW * outH)
-            val adjG = FloatArray(outW * outH)
-            val adjB = FloatArray(outW * outH)
-
-            fun addPixelAdj(idx: Int, dr: Float, dg: Float, db: Float) {
-                adjR[idx] += dr
-                adjG[idx] += dg
-                adjB[idx] += db
+            // Sample strictly inside the unmasked interior band and discard large content mismatches
+            // (e.g. shifted hair or object edges) so a single dark feature can never smear a stripe.
+            fun robustRegionShift(rx0: Int, ry0: Int, rx1: Int, ry1: Int): FloatArray? {
+                if (rx0 >= rx1 || ry0 >= ry1) return null
+                java.util.Arrays.fill(histR, 0)
+                java.util.Arrays.fill(histG, 0)
+                java.util.Arrays.fill(histB, 0)
+                val total = (rx1 - rx0) * (ry1 - ry0)
+                var valid = 0
+                for (y in ry0 until ry1) {
+                    val oRow = y * iw
+                    val gRow = (iy + y) * outW + ix
+                    for (x in rx0 until rx1) {
+                        val op = origPixels[oRow + x]
+                        val gp = genPixels[gRow + x]
+                        val dr = ((op shr 16) and 0xFF) - ((gp shr 16) and 0xFF)
+                        val dg = ((op shr 8) and 0xFF) - ((gp shr 8) and 0xFF)
+                        val db = (op and 0xFF) - (gp and 0xFF)
+                        if (kotlin.math.abs(dr) > outlierThreshold ||
+                            kotlin.math.abs(dg) > outlierThreshold ||
+                            kotlin.math.abs(db) > outlierThreshold
+                        ) {
+                            continue
+                        }
+                        histR[dr + 255]++
+                        histG[dg + 255]++
+                        histB[db + 255]++
+                        valid++
+                    }
+                }
+                val minValid = min(total, max(16, total / 7))
+                if (valid < minValid) return null
+                val sr = histogramTrimmedMean(histR, valid)
+                val sg = histogramTrimmedMean(histG, valid)
+                val sb = histogramTrimmedMean(histB, valid)
+                return if (sr == 0f && sg == 0f && sb == 0f) null else floatArrayOf(sr, sg, sb)
             }
+
+            val maxActiveEdges = 4
+            val shiftR = FloatArray(maxActiveEdges)
+            val shiftG = FloatArray(maxActiveEdges)
+            val shiftB = FloatArray(maxActiveEdges)
+            val invDecay = FloatArray(maxActiveEdges)
+            val edgeKind = IntArray(maxActiveEdges) // 0=left, 1=right, 2=top, 3=bottom
+            var edgeCount = 0
+
+            fun addEdge(kind: Int, padPx: Int, shift: FloatArray?) {
+                if (shift == null) return
+                val decay = max(48f * scaleFactor, padPx * 0.7f)
+                edgeKind[edgeCount] = kind
+                shiftR[edgeCount] = shift[0]
+                shiftG[edgeCount] = shift[1]
+                shiftB[edgeCount] = shift[2]
+                invDecay[edgeCount] = 1f / decay
+                edgeCount++
+            }
+
+            val xOff = (overlapScaled + safetyMargin).coerceAtMost(iw / 3)
+            val xBand = sampleBand.coerceAtMost(max(1, iw / 6))
+            val yOff = (overlapScaled + safetyMargin).coerceAtMost(ih / 3)
+            val yBand = sampleBand.coerceAtMost(max(1, ih / 6))
 
             if (hasLeftPad) {
-                val raw = FloatArray(ih * 3)
-                for (y in 0 until ih) {
-                    var sr = 0f; var sg = 0f; var sb = 0f
-                    for (k in 0 until ring) {
-                        val op = origPixels[y * iw + k]
-                        val gp = genPixels[(iy + y) * outW + (ix + k)]
-                        sr += ((op shr 16) and 0xFF) - ((gp shr 16) and 0xFF)
-                        sg += ((op shr 8) and 0xFF) - ((gp shr 8) and 0xFF)
-                        sb += (op and 0xFF) - (gp and 0xFF)
-                    }
-                    val inv = 1f / ring
-                    raw[y * 3] = sr * inv; raw[y * 3 + 1] = sg * inv; raw[y * 3 + 2] = sb * inv
-                }
-                val prof = smooth1d(raw, ih, blurR)
-                val decay = max(56f * scaleFactor, ix * 0.85f)
-                val xEnd = min(outW, ix + feather + inset)
-                for (x in 0 until xEnd) {
-                    val dist = max(0f, (ix - x).toFloat())
-                    val w = kotlin.math.exp(-Math.pow((dist / decay).toDouble(), 1.3).toFloat())
-                    for (y in 0 until ih) {
-                        val pi = y * 3
-                        addPixelAdj((iy + y) * outW + x, prof[pi] * w, prof[pi + 1] * w, prof[pi + 2] * w)
-                    }
-                }
+                val x1 = (xOff + xBand).coerceIn(xOff + 1, iw)
+                addEdge(0, ix, robustRegionShift(xOff, sampleY0, x1, sampleY1))
             }
-
             if (hasRightPad) {
-                val raw = FloatArray(ih * 3)
-                for (y in 0 until ih) {
-                    var sr = 0f; var sg = 0f; var sb = 0f
-                    for (k in 0 until ring) {
-                        val ox = iw - 1 - k
-                        val op = origPixels[y * iw + ox]
-                        val gp = genPixels[(iy + y) * outW + (ix + ox)]
-                        sr += ((op shr 16) and 0xFF) - ((gp shr 16) and 0xFF)
-                        sg += ((op shr 8) and 0xFF) - ((gp shr 8) and 0xFF)
-                        sb += (op and 0xFF) - (gp and 0xFF)
-                    }
-                    val inv = 1f / ring
-                    raw[y * 3] = sr * inv; raw[y * 3 + 1] = sg * inv; raw[y * 3 + 2] = sb * inv
-                }
-                val prof = smooth1d(raw, ih, blurR)
-                val padW = outW - (ix + iw)
-                val decay = max(56f * scaleFactor, padW * 0.85f)
-                val xStart = max(0, ix + iw - feather - inset)
-                for (x in xStart until outW) {
-                    val dist = max(0f, (x - (ix + iw - 1)).toFloat())
-                    val w = kotlin.math.exp(-Math.pow((dist / decay).toDouble(), 1.3).toFloat())
-                    for (y in 0 until ih) {
-                        val pi = y * 3
-                        addPixelAdj((iy + y) * outW + x, prof[pi] * w, prof[pi + 1] * w, prof[pi + 2] * w)
-                    }
-                }
+                val x0 = (iw - xOff - xBand).coerceIn(0, max(0, iw - xOff - 1))
+                val x1 = (iw - xOff).coerceIn(x0 + 1, iw)
+                addEdge(1, outW - (ix + iw), robustRegionShift(x0, sampleY0, x1, sampleY1))
             }
-
             if (hasTopPad) {
-                val raw = FloatArray(iw * 3)
-                for (x in 0 until iw) {
-                    var sr = 0f; var sg = 0f; var sb = 0f
-                    for (k in 0 until ring) {
-                        val op = origPixels[k * iw + x]
-                        val gp = genPixels[(iy + k) * outW + (ix + x)]
-                        sr += ((op shr 16) and 0xFF) - ((gp shr 16) and 0xFF)
-                        sg += ((op shr 8) and 0xFF) - ((gp shr 8) and 0xFF)
-                        sb += (op and 0xFF) - (gp and 0xFF)
-                    }
-                    val inv = 1f / ring
-                    raw[x * 3] = sr * inv; raw[x * 3 + 1] = sg * inv; raw[x * 3 + 2] = sb * inv
-                }
-                val prof = smooth1d(raw, iw, blurR)
-                val decay = max(56f * scaleFactor, iy * 0.85f)
-                val yEnd = min(outH, iy + feather + inset)
-                for (y in 0 until yEnd) {
-                    val dist = max(0f, (iy - y).toFloat())
-                    val w = kotlin.math.exp(-Math.pow((dist / decay).toDouble(), 1.3).toFloat())
-                    val row = y * outW
-                    for (x in 0 until iw) {
-                        val pi = x * 3
-                        addPixelAdj(row + ix + x, prof[pi] * w, prof[pi + 1] * w, prof[pi + 2] * w)
-                    }
-                }
+                val y1 = (yOff + yBand).coerceIn(yOff + 1, ih)
+                addEdge(2, iy, robustRegionShift(sampleX0, yOff, sampleX1, y1))
             }
-
             if (hasBotPad) {
-                val raw = FloatArray(iw * 3)
-                for (x in 0 until iw) {
-                    var sr = 0f; var sg = 0f; var sb = 0f
-                    for (k in 0 until ring) {
-                        val oy = ih - 1 - k
-                        val op = origPixels[oy * iw + x]
-                        val gp = genPixels[(iy + oy) * outW + (ix + x)]
-                        sr += ((op shr 16) and 0xFF) - ((gp shr 16) and 0xFF)
-                        sg += ((op shr 8) and 0xFF) - ((gp shr 8) and 0xFF)
-                        sb += (op and 0xFF) - (gp and 0xFF)
-                    }
-                    val inv = 1f / ring
-                    raw[x * 3] = sr * inv; raw[x * 3 + 1] = sg * inv; raw[x * 3 + 2] = sb * inv
-                }
-                val prof = smooth1d(raw, iw, blurR)
-                val padH = outH - (iy + ih)
-                val decay = max(56f * scaleFactor, padH * 0.85f)
-                val yStart = max(0, iy + ih - feather - inset)
-                for (y in yStart until outH) {
-                    val dist = max(0f, (y - (iy + ih - 1)).toFloat())
-                    val w = kotlin.math.exp(-Math.pow((dist / decay).toDouble(), 1.3).toFloat())
-                    val row = y * outW
-                    for (x in 0 until iw) {
-                        val pi = x * 3
-                        addPixelAdj(row + ix + x, prof[pi] * w, prof[pi + 1] * w, prof[pi + 2] * w)
-                    }
-                }
+                val y0 = (ih - yOff - yBand).coerceIn(0, max(0, ih - yOff - 1))
+                val y1 = (ih - yOff).coerceIn(y0 + 1, ih)
+                addEdge(3, outH - (iy + ih), robustRegionShift(sampleX0, y0, sampleX1, y1))
             }
 
-            for (i in genPixels.indices) {
-                val dr = adjR[i]; val dg = adjG[i]; val db = adjB[i]
-                if (dr == 0f && dg == 0f && db == 0f) continue
-                val p = genPixels[i]
-                val r = (((p shr 16) and 0xFF) + dr.coerceIn(-maxShift, maxShift)).roundToInt().coerceIn(0, 255)
-                val g = (((p shr 8) and 0xFF) + dg.coerceIn(-maxShift, maxShift)).roundToInt().coerceIn(0, 255)
-                val b = ((p and 0xFF) + db.coerceIn(-maxShift, maxShift)).roundToInt().coerceIn(0, 255)
-                genPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            if (edgeCount > 0) {
+                val lutMaxU = 4f
+                val lutSize = 1024
+                val lutScale = lutSize / lutMaxU
+                val falloffLut = FloatArray(lutSize + 1) { idx ->
+                    val u = idx.toFloat() / lutScale
+                    kotlin.math.exp(-Math.pow(u.toDouble(), 1.3).toFloat())
+                }
+                fun falloff(u: Float): Float {
+                    if (u <= 0f) return 1f
+                    if (u >= lutMaxU) return 0f
+                    return falloffLut[(u * lutScale).toInt()]
+                }
+
+                val coreLeft = if (hasLeftPad) ix + inset + feather else 0
+                val coreRight = if (hasRightPad) ix + iw - inset - feather else outW
+                val coreTop = if (hasTopPad) iy + inset + feather else 0
+                val coreBot = if (hasBotPad) iy + ih - inset - feather else outH
+                val origRight = ix + iw - 1
+                val origBot = iy + ih - 1
+
+                for (y in 0 until outH) {
+                    val inCoreY = y in coreTop until coreBot
+                    val dyAbove = if (y < iy) (iy - y).toFloat() else 0f
+                    val dyBelow = if (y > origBot) (y - origBot).toFloat() else 0f
+                    val dyOutside = if (y < iy) dyAbove else dyBelow
+                    val row = y * outW
+                    for (x in 0 until outW) {
+                        if (inCoreY && x in coreLeft until coreRight) continue
+                        val dxLeft = if (x < ix) (ix - x).toFloat() else 0f
+                        val dxRight = if (x > origRight) (x - origRight).toFloat() else 0f
+                        val dxOutside = if (x < ix) dxLeft else dxRight
+
+                        var sumW = 0f
+                        var maxW = 0f
+                        var accR = 0f
+                        var accG = 0f
+                        var accB = 0f
+                        for (e in 0 until edgeCount) {
+                            val dist = when (edgeKind[e]) {
+                                0 -> kotlin.math.hypot(dxLeft, dyOutside)
+                                1 -> kotlin.math.hypot(dxRight, dyOutside)
+                                2 -> kotlin.math.hypot(dxOutside, dyAbove)
+                                else -> kotlin.math.hypot(dxOutside, dyBelow)
+                            }
+                            val w = falloff(dist * invDecay[e])
+                            if (w <= 0f) continue
+                            sumW += w
+                            if (w > maxW) maxW = w
+                            accR += shiftR[e] * w
+                            accG += shiftG[e] * w
+                            accB += shiftB[e] * w
+                        }
+                        if (sumW <= 1e-6f) continue
+                        val scale = maxW / sumW
+                        val dr = (accR * scale).coerceIn(-maxShift, maxShift)
+                        val dg = (accG * scale).coerceIn(-maxShift, maxShift)
+                        val db = (accB * scale).coerceIn(-maxShift, maxShift)
+                        val p = genPixels[row + x]
+                        val r = (((p shr 16) and 0xFF) + dr).roundToInt().coerceIn(0, 255)
+                        val g = (((p shr 8) and 0xFF) + dg).roundToInt().coerceIn(0, 255)
+                        val b = ((p and 0xFF) + db).roundToInt().coerceIn(0, 255)
+                        genPixels[row + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
+                }
             }
         }
 

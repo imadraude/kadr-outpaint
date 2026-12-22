@@ -65,6 +65,26 @@ class WorkerTest(unittest.TestCase):
                 worker['prepare']()
             install.assert_not_called()
 
+    def test_detect_expand_sides_and_trim_caption(self):
+        import numpy as np
+        mask = np.zeros((100, 80), dtype=np.uint8)
+        mask[:20, :] = 255
+        sides, box = worker['_detect_expand_sides'](mask)
+        self.assertEqual(sides, ['top'])
+        self.assertEqual(box, (0, 20, 80, 100))
+
+        mask[:, :10] = 255
+        sides, box = worker['_detect_expand_sides'](mask)
+        self.assertEqual(sides, ['top', 'left'])
+        self.assertEqual(box, (10, 20, 80, 100))
+
+        self.assertEqual(worker['_trim_caption']('  "Purple\nwall above."  '), 'Purple wall above.')
+        long_text = 'word ' * 150
+        trimmed = worker['_trim_caption'](long_text, limit=40)
+        self.assertLessEqual(len(trimmed), 40)
+        self.assertTrue(trimmed.endswith('word'))
+        self.assertIn('top', worker['_caption_instruction'](['top']))
+
 
 if __name__ == '__main__':
     unittest.main()

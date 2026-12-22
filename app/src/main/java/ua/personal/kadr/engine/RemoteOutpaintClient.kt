@@ -79,6 +79,7 @@ object RemoteOutpaintClient {
         steps: Int,
         seed: Long,
         hasCustomPrompt: Boolean,
+        autoCaption: Boolean = !hasCustomPrompt,
         onConnection: (HttpURLConnection?) -> Unit
     ): Bitmap {
         val clean = normalizeBaseUrl(baseUrl)
@@ -101,6 +102,7 @@ object RemoteOutpaintClient {
             put("seed", seed)
             put("model", "flux_fill")
             put("has_custom_prompt", hasCustomPrompt)
+            put("auto_caption", autoCaption)
         }
         val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
 

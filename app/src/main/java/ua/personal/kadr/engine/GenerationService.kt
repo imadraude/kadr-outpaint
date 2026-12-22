@@ -137,7 +137,8 @@ class GenerationService : Service() {
         elapsedSeconds: Double,
         usedBackend: String,
         stepsCompleted: Int,
-        initialFallbackNotice: String?
+        initialFallbackNotice: String?,
+        maskOverlapPxWork: Int
     ) {
         val s = job.settings
         var fallbackNotice = initialFallbackNotice
@@ -149,7 +150,8 @@ class GenerationService : Service() {
                 plan = job.plan,
                 featherPxWork = s.featherPx,
                 colorMatch = s.colorMatch,
-                keepOriginalFullRes = s.keepOriginalFullRes
+                keepOriginalFullRes = s.keepOriginalFullRes,
+                maskOverlapPxWork = maskOverlapPxWork
             )
         } catch (oom: OutOfMemoryError) {
             if (!s.keepOriginalFullRes) throw oom
@@ -162,7 +164,8 @@ class GenerationService : Service() {
                 plan = job.plan,
                 featherPxWork = s.featherPx,
                 colorMatch = s.colorMatch,
-                keepOriginalFullRes = false
+                keepOriginalFullRes = false,
+                maskOverlapPxWork = maskOverlapPxWork
             )
         }
 
@@ -219,7 +222,7 @@ class GenerationService : Service() {
         val steps = if (s.stepsOverride > 0) s.stepsOverride else 28
         val hasCustomPrompt = s.userPrompt.trim().isNotEmpty()
         val prompt = s.userPrompt.trim().ifEmpty {
-            "Seamlessly extend the existing photograph. Continue nearby textures and lines with matching focus, fine detail, grain, lighting and perspective."
+            "Seamlessly extend this single photograph with natural matching background, wall, ceiling, floor, sky or open environment, matching lighting, colors, grain and perspective. No borders, no frames, no duplicate subjects."
         }
 
         GenerationBus.update {
@@ -271,7 +274,7 @@ class GenerationService : Service() {
 
             val executor = ColabKernelExecutor(colabHttp)
             executor.runOutpaint(
-                cache = ColabPromptCache(cacheDir, prompt),
+                cache = if (hasCustomPrompt) ColabPromptCache(cacheDir, prompt) else null,
                 cacheScope = scope,
                 session = session,
                 sessionStore = sessionStore,
@@ -284,6 +287,7 @@ class GenerationService : Service() {
                 seed = s.seed,
                 hfToken = s.colabHfToken,
                 hasCustomPrompt = hasCustomPrompt,
+                autoCaption = !hasCustomPrompt,
                 onProgress = { stage, detail, completed, total, stepSec ->
                     if (!GenerationBus.state.value.cancelling) {
                         GenerationBus.update {
@@ -372,7 +376,8 @@ class GenerationService : Service() {
             elapsedSeconds = elapsed,
             usedBackend = "Colab $shortGpu · $modelLabel",
             stepsCompleted = steps,
-            initialFallbackNotice = null
+            initialFallbackNotice = null,
+            maskOverlapPxWork = 12
         )
         genBmp.recycle()
     }
@@ -396,7 +401,7 @@ class GenerationService : Service() {
         val steps = if (s.stepsOverride > 0) s.stepsOverride else 28
         val hasCustomPrompt = s.userPrompt.trim().isNotEmpty()
         val prompt = s.userPrompt.trim().ifEmpty {
-            "Seamlessly extend the existing photograph. Continue nearby textures and lines with matching focus, fine detail, grain, lighting and perspective."
+            "Seamlessly extend this single photograph with natural matching background, wall, ceiling, floor, sky or open environment, matching lighting, colors, grain and perspective. No borders, no frames, no duplicate subjects."
         }
 
         GenerationBus.update {
@@ -451,6 +456,7 @@ class GenerationService : Service() {
                 steps = steps,
                 seed = s.seed,
                 hasCustomPrompt = hasCustomPrompt,
+                autoCaption = !hasCustomPrompt,
                 onConnection = { activeRemoteConn = it }
             )
         } catch (t: Throwable) {
@@ -491,7 +497,8 @@ class GenerationService : Service() {
             elapsedSeconds = elapsed,
             usedBackend = "remote:$modelLabel",
             stepsCompleted = steps,
-            initialFallbackNotice = null
+            initialFallbackNotice = null,
+            maskOverlapPxWork = 12
         )
         genBmp.recycle()
     }
@@ -761,7 +768,8 @@ class GenerationService : Service() {
                     elapsedSeconds = res.elapsedSeconds,
                     usedBackend = res.usedBackend,
                     stepsCompleted = steps,
-                    initialFallbackNotice = fallbackNotice
+                    initialFallbackNotice = fallbackNotice,
+                    maskOverlapPxWork = if (pipeline.usesMask) 8 else 0
                 )
                 genBmp.recycle()
                 return
