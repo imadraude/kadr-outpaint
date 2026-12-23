@@ -177,6 +177,7 @@ class MainActivity : AppCompatActivity() {
             binding.outpaintCanvas.compareSplitEnabled = checked
         }
         binding.tvBackToEdit.setOnClickListener { exitResultMode() }
+        binding.tvRegenerate.setOnClickListener { onPrimaryClicked(forceRandomSeed = true) }
         binding.btnExpandAgain.setOnClickListener { promoteResultToSource() }
         binding.btnSave.setOnClickListener { saveCurrentResult() }
         binding.btnShare.setOnClickListener { shareCurrentResult() }
@@ -326,7 +327,7 @@ class MainActivity : AppCompatActivity() {
         binding.outpaintCanvas.dimensionLabel = "${result.width}×${result.height}" +
             if (detail.isNotBlank()) " · $detail" else ""
         binding.resultBar.visibility = View.VISIBLE
-        binding.tvBackToEdit.visibility = View.VISIBLE
+        binding.resultSecondaryRow.visibility = View.VISIBLE
         binding.editorControls.visibility = View.GONE
         updateSaveButton(saving = isSavingResult, saved = savedUri != null)
     }
@@ -336,7 +337,7 @@ class MainActivity : AppCompatActivity() {
         binding.outpaintCanvas.compareSplitEnabled = false
         binding.btnCompare.isChecked = false
         binding.resultBar.visibility = View.GONE
-        binding.tvBackToEdit.visibility = View.GONE
+        binding.resultSecondaryRow.visibility = View.GONE
         binding.editorControls.visibility = View.VISIBLE
         updateDimensionsAndCta()
     }
@@ -463,7 +464,7 @@ class MainActivity : AppCompatActivity() {
         binding.tvBottomHint.text = ramHint
     }
 
-    private fun onPrimaryClicked() {
+    private fun onPrimaryClicked(forceRandomSeed: Boolean = false) {
         val isColab = settings.backend == "colab"
         val isRemote = settings.backend == "remote"
         val preset = ModelCatalog.presetById(settings.activePresetId)
@@ -511,14 +512,14 @@ class MainActivity : AppCompatActivity() {
                                 Toast.makeText(this@MainActivity, failure.message, Toast.LENGTH_LONG).show()
                             } else if (currentBitmap === bmp && settings.backend == "colab" &&
                                 !GenerationBus.state.value.isRunning) {
-                                onPrimaryClicked()
+                                onPrimaryClicked(forceRandomSeed)
                             }
                         }
                     }
                     .setNeutralButton("Запросити нову") { _, _ ->
                         if (store.previousSession() == previous) {
                             store.clear()
-                            onPrimaryClicked()
+                            onPrimaryClicked(forceRandomSeed)
                         }
                     }
                     .setNegativeButton("Скасувати", null)
@@ -538,13 +539,17 @@ class MainActivity : AppCompatActivity() {
             notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
+        val jobSettings = if (forceRandomSeed) settings.copy(seed = -1L) else settings
+        if (binding.outpaintCanvas.showResultMode) {
+            exitResultMode()
+        }
         GenerationService.start(
             this,
             GenerationJob(
                 original = bmp,
                 plan = plan,
                 presetId = preset.id,
-                settings = settings
+                settings = jobSettings
             )
         )
     }

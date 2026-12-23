@@ -221,9 +221,7 @@ class GenerationService : Service() {
         val modelLabel = "FLUX.1-Fill"
         val steps = if (s.stepsOverride > 0) s.stepsOverride else 28
         val hasCustomPrompt = s.userPrompt.trim().isNotEmpty()
-        val prompt = s.userPrompt.trim().ifEmpty {
-            "Seamlessly extend this single photograph with natural matching background, wall, ceiling, floor, sky or open environment, matching lighting, colors, grain and perspective. No borders, no frames, no duplicate subjects."
-        }
+        val prompt = s.userPrompt.trim()
 
         GenerationBus.update {
             it.copy(
@@ -400,9 +398,7 @@ class GenerationService : Service() {
         val modelLabel = "FLUX.1-Fill"
         val steps = if (s.stepsOverride > 0) s.stepsOverride else 28
         val hasCustomPrompt = s.userPrompt.trim().isNotEmpty()
-        val prompt = s.userPrompt.trim().ifEmpty {
-            "Seamlessly extend this single photograph with natural matching background, wall, ceiling, floor, sky or open environment, matching lighting, colors, grain and perspective. No borders, no frames, no duplicate subjects."
-        }
+        val prompt = s.userPrompt.trim()
 
         GenerationBus.update {
             it.copy(

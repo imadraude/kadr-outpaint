@@ -144,8 +144,8 @@ def exercise(directory):
         cap_calls = []
         encoded_prompts = []
 
-        def fake_caption(cap_dir, crop_img, sides, device):
-            cap_calls.append((sides, crop_img.size))
+        def fake_caption(cap_dir, strips, device):
+            cap_calls.append([(side, img.size) for side, img in strips])
             return 'Purple LED-lit bedroom wall and angled ceiling.'
 
         def fake_encode(factory, d, text, dev):
@@ -156,8 +156,8 @@ def exercise(directory):
                         _cache_dir=directory, auto_caption=True, has_custom_prompt=False)
         with patch.dict(worker['_generate'].__globals__, _run_joycaption=fake_caption, _encode_prompt=fake_encode):
             worker['_generate'](auto_cfg, image, mask, torch.float32, 42, 'cpu')
-            assert cap_calls == [(['top'], (256, 192))]
-            assert encoded_prompts == ['Seamlessly extend this single photograph. Purple LED-lit bedroom wall and angled ceiling.']
+            assert cap_calls == [[('top', (256, 48))]]
+            assert encoded_prompts == ['Purple LED-lit bedroom wall and angled ceiling.']
             assert set(worker['_CAPTION_FILES']).issubset(set(requests))
             requests.clear()
             worker['_generate'](auto_cfg, image, mask, torch.float32, 43, 'cpu')

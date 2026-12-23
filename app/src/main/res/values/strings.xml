@@ -7,7 +7,8 @@
     <string name="cancel">Скасувати</string>
     <string name="save">Зберегти</string>
     <string name="share">Поділитися</string>
-    <string name="expand_again">Ще раз</string>
+    <string name="expand_again">Доповнити</string>
+    <string name="regenerate_variant">↻ Інший варіант</string>
     <string name="models">Моделі</string>
     <string name="settings">Параметри</string>
     <string name="diagnostics">Залізо</string>

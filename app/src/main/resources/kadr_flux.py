@@ -1,8 +1,10 @@
 import base64
+import ctypes
 import gc
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -15,7 +17,7 @@ from pathlib import Path
 REQUIREMENTS = "diffusers==0.36.0 transformers==4.57.3 accelerate==1.12.0 safetensors==0.7.0 bitsandbytes==0.49.0 sentencepiece==0.2.1 gguf==0.17.1 huggingface-hub==0.36.0"
 _state = globals().setdefault('_kadr_flux_v9', {})
 _lock = _state.setdefault('lock', threading.Lock())
-_WORKER_VER = 10
+_WORKER_VER = 13
 
 # Ревізії фіксують ваги й токенізатори, на яких обчислено кеш опису.
 _MODEL_REPO = 'CutePickle/FLUX.1-Fill-dev-nf4'
@@ -51,12 +53,8 @@ _TEXT_FILES = (
 )
 _TEXT_SHAPES = ((1, 256, 4096), (1, 768))
 _PROMPT_BYTES = 32 + 2 * (256 * 4096 + 768)
-_FALLBACK_PROMPT = (
-    'Seamlessly extend this single photograph with natural matching background, wall, ceiling, '
-    'floor, sky or open environment, matching lighting, colors, grain and perspective. '
-    'No borders, no frames, no duplicate subjects.'
-)
-_GUIDANCE_SCALE = 28.0
+_FALLBACK_PROMPT = ''
+_GUIDANCE_SCALE = 30.0
 
 
 def _deps_ready():
@@ -193,26 +191,88 @@ def _detect_expand_sides(mask_np):
     return sides, (x0, y0, x1, y1)
 
 
-def _caption_instruction(sides):
-    where = ', '.join(sides) if sides else 'around the edges'
+def _edge_strip_crops(img, sides, box, ratio=0.16, min_px=48, max_px=224):
+    x0, y0, x1, y1 = box
+    cw, ch = max(1, x1 - x0), max(1, y1 - y0)
+    strip_h = min(ch, max(min_px, min(max_px, int(round(ch * ratio)))))
+    strip_w = min(cw, max(min_px, min(max_px, int(round(cw * ratio)))))
+    crops = []
+    for side in sides:
+        if side == 'top':
+            crops.append((side, img.crop((x0, y0, x1, y0 + strip_h))))
+        elif side == 'bottom':
+            crops.append((side, img.crop((x0, y1 - strip_h, x1, y1))))
+        elif side == 'left':
+            crops.append((side, img.crop((x0, y0, x0 + strip_w, y1))))
+        elif side == 'right':
+            crops.append((side, img.crop((x1 - strip_w, y0, x1, y1))))
+    if crops:
+        return crops
+    fallback = img.crop((x0, y0, x1, y1)) if (x1 > x0 and y1 > y0) else img
+    return [('frame', fallback)]
+
+
+def _caption_instruction(side=None):
+    target = f'this narrow {side} edge strip' if side and side != 'frame' else 'this image strip'
     return (
-        f'This photograph will be outpainted (expanded) on the {where} edge(s). '
-        'In 1 to 2 concise sentences, describe only the natural background, setting, lighting, '
-        'colors, and architectural or environmental elements that should seamlessly continue into '
-        f'the expanded {where} area (for example wall, ceiling, floor, furniture, sky, or room lighting). '
-        'Match the exact color temperature, focus, and camera perspective. '
-        'Do NOT describe adding duplicate people, faces, extra bodies, text, frames, borders, or collage panels.'
+        f'Describe only the dominant background visible in {target} in one short natural phrase of 5 to 10 words. '
+        'State its real surface texture, colors, and lighting. '
+        'Do not mention people, faces, hair, furniture, distant objects, instructions, labels, or colons.'
     )
 
 
-def _trim_caption(text, limit=480):
+_CAPTION_PREFIX_RE = re.compile(
+    r'^(?:'
+    r'seamlessly extend(?:ing)?[^.:]*[.:]\s*|'
+    r'this\s+(?:image|photo|photograph|strip|crop|section|area)\s+(?:shows|depicts|contains|is|features)\s+|'
+    r'the\s+(?:top|bottom|left|right|background|edge|border|area|strip|region)\s+'
+    r'(?:(?:edge|area|side|strip|region)\s+)?(?:is|shows|has|features|contains)\s+|'
+    r'(?:background|surface|edge|description|caption)\s*:\s*'
+    r')',
+    re.IGNORECASE,
+)
+
+
+def _trim_caption(text, limit=180):
     cleaned = ' '.join((text or '').split()).strip(' "\'')
     if not cleaned:
         return ''
-    if len(cleaned) <= limit:
-        return cleaned
-    cut = cleaned.rfind(' ', 0, limit)
-    return (cleaned[:cut] if cut > 0 else cleaned[:limit]).rstrip(' ,;')
+    for _ in range(3):
+        updated = _CAPTION_PREFIX_RE.sub('', cleaned).strip(' "\'')
+        if updated == cleaned:
+            break
+        cleaned = updated
+    if ':' in cleaned:
+        cleaned = cleaned.replace(': ', ', ').replace(':', ', ')
+    cleaned = ' '.join(cleaned.split()).strip(' ,;')
+    if not cleaned:
+        return ''
+    if len(cleaned) > limit:
+        cut = cleaned.rfind(' ', 0, limit)
+        cleaned = (cleaned[:cut] if cut > 0 else cleaned[:limit]).rstrip(' ,;')
+    return cleaned[0].upper() + cleaned[1:]
+
+
+def _merge_captions(parts, limit=240):
+    seen = set()
+    unique = []
+    for raw in parts:
+        phrase = _trim_caption(raw, limit=140).rstrip('.')
+        if not phrase:
+            continue
+        key = re.sub(r'^(?:a|an|the)\s+', '', phrase.lower())
+        if key not in seen:
+            seen.add(key)
+            unique.append(phrase)
+    if not unique:
+        return ''
+    merged = unique[0] + '.' if len(unique) == 1 else ', '.join(
+        p if i == 0 else p[0].lower() + p[1:] for i, p in enumerate(unique)
+    ) + '.'
+    if len(merged) <= limit:
+        return merged
+    cut = merged.rfind(' ', 0, limit - 1)
+    return ((merged[:cut] if cut > 0 else merged[:limit - 1]).rstrip(' ,;') + '.')
 
 
 def _fix_joycaption_out_proj(model, dtype):
@@ -237,7 +297,18 @@ def _fix_joycaption_out_proj(model, dtype):
         attention.out_proj = new_out
 
 
-def _run_joycaption(directory, crop_img, sides, device):
+def _trim_memory(torch):
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    try:
+        # Повертаємо фрагментований heap у Linux, інакше завантаження GGUF дає CPU OOM.
+        ctypes.CDLL('libc.so.6').malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _run_joycaption(directory, strips, device):
     import torch
     from transformers import AutoProcessor, LlavaForConditionalGeneration
 
@@ -257,35 +328,40 @@ def _run_joycaption(directory, crop_img, sides, device):
         model.eval()
         _fix_joycaption_out_proj(model, torch.bfloat16)
 
-        convo = [
-            {'role': 'system', 'content': 'You are a helpful image captioner.'},
-            {'role': 'user', 'content': _caption_instruction(sides)},
-        ]
-        # chat_template.json JoyCaption очікує рядок у content, а не список частин.
-        convo_string = processor.apply_chat_template(convo, tokenize=False, add_generation_prompt=True)
-        inputs = processor(text=[convo_string], images=[crop_img], return_tensors='pt').to(device)
-        if 'pixel_values' in inputs:
-            inputs['pixel_values'] = inputs['pixel_values'].to(torch.bfloat16)
-        with torch.inference_mode():
-            generate_ids = model.generate(
-                **inputs,
-                max_new_tokens=96,
-                do_sample=False,
-                temperature=None,
-                top_p=None,
-                suppress_tokens=None,
-                use_cache=True,
+        captions = []
+        max_tokens = 36
+        for side, strip_img in strips:
+            convo = [
+                {'role': 'system', 'content': 'You are a helpful image captioner.'},
+                {'role': 'user', 'content': _caption_instruction(side)},
+            ]
+            # chat_template.json JoyCaption очікує рядок у content, а не список частин.
+            convo_string = processor.apply_chat_template(convo, tokenize=False, add_generation_prompt=True)
+            inputs = processor(text=[convo_string], images=[strip_img], return_tensors='pt').to(device)
+            if 'pixel_values' in inputs:
+                inputs['pixel_values'] = inputs['pixel_values'].to(torch.bfloat16)
+            with torch.inference_mode():
+                generate_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=max_tokens,
+                    do_sample=False,
+                    temperature=None,
+                    top_p=None,
+                    suppress_tokens=None,
+                    use_cache=True,
+                )
+            trimmed = generate_ids[0, inputs['input_ids'].shape[1]:]
+            caption = processor.tokenizer.decode(
+                trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
             )
-        trimmed = generate_ids[0, inputs['input_ids'].shape[1]:]
-        caption = processor.tokenizer.decode(
-            trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
-        )
-        return _trim_caption(caption)
+            captions.append(caption)
+            del generate_ids, inputs
+            generate_ids = None
+            inputs = None
+        return _merge_captions(captions)
     finally:
         del generate_ids, inputs, model, processor
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        _trim_memory(torch)
 
 
 def _encode_prompt(factory, directory, prompt, device):
@@ -304,17 +380,13 @@ def _encode_prompt(factory, directory, prompt, device):
         return text.detach().cpu(), pooled.detach().cpu()
     finally:
         del encoder
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        _trim_memory(torch)
 
 
 def _free_pipeline(torch):
     if _state.pop('pipe', None) is not None:
         _state.pop('gguf_file', None)
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+    _trim_memory(torch)
 
 
 def _ensure_worker_version(torch):
@@ -324,12 +396,16 @@ def _ensure_worker_version(torch):
         _state['ver'] = _WORKER_VER
 
 
-def _auto_prompt_key(crop_img, sides):
-    header = f'{crop_img.size}:{",".join(sides)}:'.encode()
-    return hashlib.sha256(header + crop_img.tobytes()).hexdigest()
+def _auto_prompt_key(strips, sides):
+    h = hashlib.sha256()
+    h.update(f'v{_WORKER_VER}:{",".join(sides)}:'.encode())
+    for side, img in strips:
+        h.update(f'{side}:{img.size[0]}x{img.size[1]}:'.encode())
+        h.update(img.tobytes())
+    return h.hexdigest()
 
 
-def _prepare_pipeline(cfg, dtype, device, *, crop_img=None, sides=(), gguf_file=_GGUF_FILE):
+def _prepare_pipeline(cfg, dtype, device, *, strips=(), sides=(), gguf_file=_GGUF_FILE):
     import torch
     _ensure_worker_version(torch)
     use_auto = bool(cfg.get('auto_caption')) and not cfg.get('has_custom_prompt')
@@ -337,14 +413,15 @@ def _prepare_pipeline(cfg, dtype, device, *, crop_img=None, sides=(), gguf_file=
     prompts = _state.setdefault('prompts', {})
 
     auto_key = None
-    prompt = cfg.get('prompt') or _FALLBACK_PROMPT
+    raw_prompt = cfg.get('prompt')
+    prompt = _FALLBACK_PROMPT if raw_prompt is None else raw_prompt
     source = 'memory'
     path = None
     tensors = None
     need_caption = False
 
-    if use_auto and crop_img is not None:
-        auto_key = _auto_prompt_key(crop_img, sides)
+    if use_auto and strips:
+        auto_key = _auto_prompt_key(strips, sides)
         cached = auto_prompts.get(auto_key)
         if cached is not None:
             prompt, tensors = cached
@@ -406,12 +483,13 @@ def _prepare_pipeline(cfg, dtype, device, *, crop_img=None, sides=(), gguf_file=
                 cap_dir = os.path.dirname(cap_paths[_CAPTION_FILES.index('config.json')])
                 _set_stage('Аналіз фото (JoyCaption)…')
                 cap_start = time.monotonic()
-                caption = _run_joycaption(cap_dir, crop_img, sides, device)
+                caption = _run_joycaption(cap_dir, strips, device)
                 if caption:
-                    prompt = f'Seamlessly extend this single photograph. {caption}'
+                    prompt = caption
                     source = 'joycaption'
+                    safe_cap = caption.replace('\n', ' ')[:120]
                     print(f'KADR_INFO:caption=joycaption({len(caption)} chars) sides={",".join(sides)} '
-                          f'time={time.monotonic() - cap_start:.2f}s', flush=True)
+                          f'time={time.monotonic() - cap_start:.2f}s text={safe_cap}', flush=True)
                 else:
                     prompt = _FALLBACK_PROMPT
                     source = 'fallback-empty'
@@ -460,9 +538,16 @@ def _prepare_pipeline(cfg, dtype, device, *, crop_img=None, sides=(), gguf_file=
         tokenizer=None, tokenizer_2=None, torch_dtype=dtype, local_files_only=True
     )
     pipe.to(device)
-    if hasattr(pipe, 'enable_vae_slicing'):
+    del transformer
+    _trim_memory(torch)
+    vae = getattr(pipe, 'vae', None)
+    if hasattr(vae, 'enable_slicing'):
+        vae.enable_slicing()
+    elif hasattr(pipe, 'enable_vae_slicing'):
         pipe.enable_vae_slicing()
-    if hasattr(pipe, 'enable_vae_tiling'):
+    if hasattr(vae, 'enable_tiling'):
+        vae.enable_tiling()
+    elif hasattr(pipe, 'enable_vae_tiling'):
         pipe.enable_vae_tiling()
     _state.update(pipe=pipe, precision=dtype, gguf_file=gguf_file)
     print(f'KADR_INFO:prompt={source} gguf={short_q} files_and_encode={load_start - started:.2f}s '
@@ -571,8 +656,8 @@ def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda', *,
     _img = image.convert('RGB').resize((_w, _h), Image.Resampling.LANCZOS)
     _mask = mask.convert('L').resize((_w, _h), Image.Resampling.NEAREST)
     _mask_np = np.array(_mask)
-    _sides, (_x0, _y0, _x1, _y1) = _detect_expand_sides(_mask_np)
-    _crop_img = _img.crop((_x0, _y0, _x1, _y1)) if (_x1 > _x0 and _y1 > _y0) else _img
+    _sides, _box = _detect_expand_sides(_mask_np)
+    _strips = _edge_strip_crops(_img, _sides, _box)
     _gen = torch.Generator(device=_kadr_device).manual_seed(seed)
 
     _gguf_choices = (
@@ -585,7 +670,7 @@ def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda', *,
         try:
             _pipe, (_pe_cpu, _ppe_cpu) = _prepare_pipeline(
                 _kadr_cfg, _flux_dtype, _kadr_device,
-                crop_img=_crop_img, sides=_sides, gguf_file=_gguf_file
+                strips=_strips, sides=_sides, gguf_file=_gguf_file
             )
             _started = time.monotonic()
             _step_t = [_started]
@@ -625,12 +710,12 @@ def _generate(_kadr_cfg, image, mask, _flux_dtype, seed, _kadr_device='cuda', *,
                 if fast:
                     _configure_t4(_pipe, False)
             break
-        except torch.cuda.OutOfMemoryError as error:
+        except (torch.cuda.OutOfMemoryError, MemoryError) as error:
             _last_oom = error
             _free_pipeline(torch)
             if _gguf_file == _GGUF_FALLBACK_FILE:
                 raise
-            _set_stage('Бракує VRAM для Q5_K_S — повтор із Q4_K_S…')
+            _set_stage('Бракує памʼяті для Q5_K_S — повтор із Q4_K_S…')
             _gen = torch.Generator(device=_kadr_device).manual_seed(seed)
     else:
         raise _last_oom

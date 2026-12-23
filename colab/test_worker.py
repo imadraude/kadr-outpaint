@@ -65,25 +65,61 @@ class WorkerTest(unittest.TestCase):
                 worker['prepare']()
             install.assert_not_called()
 
-    def test_detect_expand_sides_and_trim_caption(self):
+    def test_detect_expand_sides_edge_strips_and_trim_caption(self):
         import numpy as np
+        from PIL import Image
+
         mask = np.zeros((100, 80), dtype=np.uint8)
         mask[:20, :] = 255
         sides, box = worker['_detect_expand_sides'](mask)
         self.assertEqual(sides, ['top'])
         self.assertEqual(box, (0, 20, 80, 100))
 
+        img = Image.new('RGB', (1024, 976), 'purple')
+        top_strips = worker['_edge_strip_crops'](img, ['top'], (0, 305, 1024, 976))
+        self.assertEqual(len(top_strips), 1)
+        self.assertEqual(top_strips[0][0], 'top')
+        self.assertEqual(top_strips[0][1].size, (1024, 107))
+
+        side_strips = worker['_edge_strip_crops'](img, ['bottom', 'left', 'right'], (100, 50, 900, 850))
+        self.assertEqual([s for s, _ in side_strips], ['bottom', 'left', 'right'])
+        self.assertEqual(side_strips[0][1].size, (800, 128))
+        self.assertEqual(side_strips[1][1].size, (128, 800))
+        self.assertEqual(side_strips[2][1].size, (128, 800))
+
         mask[:, :10] = 255
         sides, box = worker['_detect_expand_sides'](mask)
         self.assertEqual(sides, ['top', 'left'])
         self.assertEqual(box, (10, 20, 80, 100))
 
-        self.assertEqual(worker['_trim_caption']('  "Purple\nwall above."  '), 'Purple wall above.')
+        self.assertEqual(
+            worker['_trim_caption']('  "The top area is a plain, empty ceiling with a purple lighting fill."  '),
+            'A plain, empty ceiling with a purple lighting fill.'
+        )
+        self.assertEqual(
+            worker['_trim_caption']('Background: textured brick wall with warm light'),
+            'Textured brick wall with warm light'
+        )
+        self.assertEqual(
+            worker['_trim_caption']('Seamlessly extend this photograph. Overcast grey sky.'),
+            'Overcast grey sky.'
+        )
+        self.assertEqual(
+            worker['_merge_captions'](['The top area is a plain ceiling.', 'Plain ceiling', 'Soft purple wall.']),
+            'A plain ceiling, soft purple wall.'
+        )
+        self.assertEqual(
+            worker['_merge_captions'](['Plain purple wall.', 'plain purple wall']),
+            'Plain purple wall.'
+        )
         long_text = 'word ' * 150
         trimmed = worker['_trim_caption'](long_text, limit=40)
         self.assertLessEqual(len(trimmed), 40)
         self.assertTrue(trimmed.endswith('word'))
-        self.assertIn('top', worker['_caption_instruction'](['top']))
+        self.assertIn('top', worker['_caption_instruction']('top'))
+        self.assertNotIn('smooth', worker['_caption_instruction']('top').lower())
+        self.assertEqual(worker['_GUIDANCE_SCALE'], 30.0)
+        self.assertEqual(worker['_FALLBACK_PROMPT'], '')
 
 
 if __name__ == '__main__':
